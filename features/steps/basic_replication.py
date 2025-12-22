@@ -58,9 +58,8 @@ def kill_postgres(context, name):
     return context.pctl.stop(name, kill=True, postgres=True)
 
 
-def get_wal_name(context, pg_name):
-    version = context.pctl.query(pg_name, "SHOW server_version_num").fetchone()[0]
-    return 'xlog' if int(version) / 10000 < 10 else 'wal'
+def get_wal_name(context):
+    return 'xlog' if context.pctl.server_version / 10000 < 10 else 'wal'
 
 
 @step('I add the table {table_name:w} to {pg_name:name}')
@@ -68,7 +67,7 @@ def add_table(context, table_name, pg_name):
     # parse the configuration file and get the port
     try:
         context.pctl.query(pg_name, "CREATE TABLE public.{0}()".format(table_name))
-        context.pctl.query(pg_name, "SELECT pg_switch_{0}()".format(get_wal_name(context, pg_name)))
+        context.pctl.query(pg_name, "SELECT pg_switch_{0}()".format(get_wal_name(context)))
     except pg.Error as e:
         assert False, "Error creating table {0} on {1}: {2}".format(table_name, pg_name, e)
 
@@ -77,7 +76,7 @@ def add_table(context, table_name, pg_name):
 def toggle_wal_replay(context, action, pg_name):
     # pause or resume the wal replay process
     try:
-        context.pctl.query(pg_name, "SELECT pg_{0}_replay_{1}()".format(get_wal_name(context, pg_name), action))
+        context.pctl.query(pg_name, "SELECT pg_{0}_replay_{1}()".format(get_wal_name(context), action))
     except pg.Error as e:
         assert False, "Error during {0} wal recovery on {1}: {2}".format(action, pg_name, e)
 
@@ -133,7 +132,7 @@ def replication_works(context, primary, replica, time_limit):
 @then('{name1:name} and {name2:name} have the same wal position after {timeout:d} seconds')
 def wal_positions_are_equal(context, name1, name2, timeout):
     timeout *= context.timeout_multiplier
-    wal_name = get_wal_name(context, name1)
+    wal_name = get_wal_name(context)
     lsn_func = 'pg_last_{0}_replay_{1}()'.format(wal_name, 'lsn' if wal_name == 'wal' else 'location')
     previous_lsn = None
     for _ in range(int(timeout)):

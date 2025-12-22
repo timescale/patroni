@@ -84,6 +84,25 @@ class TestSlotsHandler(BaseTestPostgresql):
                 self.p.set_role(PostgresqlRole.REPLICA)
                 self.s.sync_replication_slots(cluster, self.tags)
 
+        config = ClusterConfig(1, {'slots': {'ls': {'type': 'logical', 'plugin': 'b', 'database': 'a'}}}, 1)
+        cluster = Cluster(True, config, self.leader,
+                          Status(0, {'test_3': 10}, []),
+                          [self.me, self.other, self.leadermem], None, SyncState.empty(), None, None)
+        global_config.update(cluster)
+        with patch.object(Postgresql, 'is_primary', Mock(side_effect=[False, True])):
+            # as replica
+            self.s.sync_replication_slots(cluster, self.tags)
+            self.assertIn('ls', self.s._replication_slots)
+            self.assertEqual(self.s._replication_slots['ls'],
+                             {'type': 'logical', 'plugin': 'b', 'database': 'a', 'datoid': 5, 'catalog_xmin': 100,
+                              'confirmed_flush_lsn': 500, 'failover': False, 'synced': False, 'wal_status': 'reserved'})
+            # as primary
+            self.s.sync_replication_slots(cluster, self.tags)
+            self.assertIn('ls', self.s._replication_slots)
+            self.assertEqual(self.s._replication_slots['ls'],
+                             {'type': 'logical', 'plugin': 'b', 'database': 'a', 'datoid': 5, 'catalog_xmin': 100,
+                              'confirmed_flush_lsn': 500, 'failover': False, 'synced': False, 'wal_status': 'reserved'})
+
     def test_cascading_replica_sync_replication_slots(self):
         """Test sync with a cascading replica so physical slots are present on a replica."""
         config = ClusterConfig(1, {'slots': {'ls': {'database': 'a', 'plugin': 'b'}}}, 1)
@@ -228,7 +247,7 @@ class TestSlotsHandler(BaseTestPostgresql):
             self.assertEqual(self.s.sync_replication_slots(self.cluster, self.tags), [])
 
         with patch.object(SlotsHandler, '_query', Mock(return_value=[('ls', 'logical', 1, 499, 'b',
-                                                                      'a', 5, 100, 500, 'reserved')])), \
+                                                                      'a', 5, 100, 500, 'reserved', False, False)])), \
                 patch.object(MockCursor, 'execute', Mock(side_effect=psycopg.OperationalError)), \
                 patch.object(SlotsAdvanceThread, 'schedule') as advance_mock:
             advance_mock.return_value = (True, ['ls'])
@@ -463,7 +482,20 @@ class TestSlotsHandler(BaseTestPostgresql):
     @patch.object(Postgresql, 'is_primary', Mock(return_value=False))
     @patch.object(Postgresql, 'major_version', PropertyMock(return_value=170000))
     @patch.object(Postgresql, '_query',
-                  Mock(return_value=[('ls', 'logical', 1, 104, 'b', 'a', 5, 12345, 105, 'reserved'),
+                  Mock(return_value=[('ls', 'logical', 1, 104, 'b', 'a', 5, 12345, 105, 'reserved', True, False)]))
+    def test__drop_incorrect_failover_synced_slots(self):
+        config = ClusterConfig(1, {}, 1)
+        cluster = Cluster(True, config, self.leader, Status(0, {}, []),
+                          [self.me, self.other, self.leadermem], None, SyncState.empty(), None, None)
+        with patch('patroni.postgresql.slots.logger.info') as mock_info:
+            self.s.sync_replication_slots(cluster, self.tags)
+            self.assertEqual(mock_info.call_args_list[0][0],
+                             ("Trying to drop logical replication slot '%s' with failover=true and synced=false", 'ls'))
+
+    @patch.object(Postgresql, 'is_primary', Mock(return_value=False))
+    @patch.object(Postgresql, 'major_version', PropertyMock(return_value=170000))
+    @patch.object(Postgresql, '_query',
+                  Mock(return_value=[('ls', 'logical', 1, 104, 'b', 'a', 5, 12345, 105, 'reserved', True, True),
                                      ('test_1', 'physical', 1, 12345, None, None, None, None, None, 'lost')]))
     def test__drop_incorrect_slots(self):
         config = ClusterConfig(1, {}, 1)

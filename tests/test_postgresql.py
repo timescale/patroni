@@ -1539,7 +1539,7 @@ class TestPostgresql2(BaseTestPostgresql):
         self.assertIn('diff(pg_catalog.pg_current_xlog_location(', self.p.cluster_info_query)
         self.assertNotIn('WHERE NOT temporary', self.p.cluster_info_query)
         self.p._major_version = 180000
-        self.assertIn('WHERE NOT temporary AND NOT failover', self.p.cluster_info_query)
+        self.assertIn('WHERE NOT temporary AND (NOT failover OR NOT synced)', self.p.cluster_info_query)
         self.p.set_role(PostgresqlRole.STANDBY_LEADER)
         self.assertIn('_replay_paused(), timeline_id, CASE', self.p.cluster_info_query)
         self.p._major_version = 190000
