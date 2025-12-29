@@ -702,7 +702,7 @@ class Postgresql(object):
         # we noticed that postgres was restarted, force syncing of replication slots and check of logical slots
         self.slots_handler.schedule()
 
-        found = PostmasterProcess.from_pidfile(self._data_dir)
+        found = PostmasterProcess.from_pidfile(self.pgcommand('postgres'), self._data_dir)
         with self._postmaster_lock:
             if self._postmaster_proc is cached:
                 self._postmaster_proc = found
@@ -782,7 +782,7 @@ class Postgresql(object):
         launcher, cached = self._launch_process, self._postmaster_proc
         if cached is not None and PostmasterProcess.alive(cached):
             return cached, False
-        found = PostmasterProcess.from_pidfile(self._data_dir)
+        found = PostmasterProcess.from_pidfile(self.pgcommand('postgres'), self._data_dir)
         if found is not None and PostmasterProcess.alive(found):
             return found, False
         stopped = (launcher is None or not PostmasterProcess.alive(launcher)) \

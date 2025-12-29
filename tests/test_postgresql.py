@@ -131,7 +131,7 @@ class TestPostgresql(BaseTestPostgresql):
         postmaster.is_running.side_effect = [True, False]
         postmaster.signal_stop.return_value = None
         self.p.shutdown_fence(0)
-        lookup.assert_called_with(self.p.data_dir)
+        lookup.assert_called_with(self.p.pgcommand('postgres'), self.p.data_dir)
         postmaster.signal_stop.assert_called_once_with('fast', self.p.pgcommand('pg_ctl'))
         postmaster.wait.assert_called_once_with(timeout=None)
         self.assertEqual(launcher.is_running.call_count, 3)
