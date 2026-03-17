@@ -494,6 +494,10 @@ class TestHa(PostgresInit):
         with patch.object(Watchdog, 'keepalive') as mock_keepalive:
             self.assertEqual(self.ha.run_cycle(), 'acquired session lock as a leader')
             mock_keepalive.assert_called_once_with()
+            # primary_race_backoff doesn't postpone the keepalive
+            with patch.object(global_config.__class__, 'primary_race_backoff', PropertyMock(return_value=3)):
+                self.assertEqual(self.ha.run_cycle(), 'acquired session lock as a leader')
+            self.assertEqual(mock_keepalive.call_count, 2)
 
     def test_leader_race_with_deferred_watchdog_config(self):
         # After running as a primary with the watchdog mode off the watchdog stays active without a device,
@@ -2169,9 +2173,25 @@ class TestHa(PostgresInit):
         self.ha.has_lock = true
         self.assertEqual(self.ha.run_cycle(), 'no action. I am (postgresql0), the leader with the lock')
 
+    @patch.object(global_config.__class__, 'primary_race_backoff', PropertyMock(return_value=3))
+    def test_primary_race_backoff(self):
+        self.p.is_primary = false
+        self.ha.cluster = get_cluster_initialized_with_leader()
+        self.ha.run_cycle()
+        self.assertEqual(self.ha.run_cycle(),
+                         'no action. I am (postgresql0), a secondary, and following a leader (leader)')
+        self.ha.cluster = get_cluster_initialized_without_leader()
+        with patch('patroni.postgresql.Postgresql.replication_state', return_value='streaming'), \
+                patch('patroni.postgresql.Postgresql.last_operation', return_value=11), \
+                patch('patroni.dcs.AbstractDCS.watch', Mock()):
+            self.assertTrue(self.ha.run_cycle().startswith('My (postgresql0) wal position moved'))
+            self.ha.watch(10)
+
     def test_watch(self):
         self.ha.cluster = get_cluster_initialized_with_leader()
         self.ha.watch(0)
+        with patch('patroni.async_executor.AsyncExecutor.busy', PropertyMock(return_value=True)):
+            self.ha.watch(0)
 
     def test_wakeup(self):
         self.ha.wakeup()
