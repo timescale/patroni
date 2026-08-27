@@ -467,6 +467,19 @@ class TestRestApiHandler(unittest.TestCase):
         type(mock_dcs).failsafe = PropertyMock(return_value=None)
         self.assertIsNotNone(MockRestApiServer(RestApiHandler, 'GET /metrics'))
 
+    @patch.object(MockPatroni, 'dcs', Mock())
+    @patch('ssl._ssl._test_decode_cert', Mock(return_value={'notAfter': 'Aug 15 21:10:38 2026 GMT'}))
+    def test_do_GET_metrics_certificate_expiry(self):
+        with patch.object(RestApiHandler, 'write_response') as response_mock:
+            MockRestApiServer(RestApiHandler, 'GET /metrics')
+            self.assertIn('patroni_restapi_certificate_expiry{scope="dummy",name="test"} 1786828238',
+                          response_mock.call_args[0][1])
+
+        with patch.object(RestApiHandler, 'write_response') as response_mock:
+            MockRestApiServer(RestApiHandler, 'GET /metrics',
+                              {'listen': '127.0.0.1:8008', 'auth': 'test:test'})
+            self.assertNotIn('patroni_restapi_certificate_expiry', response_mock.call_args[0][1])
+
     @patch.object(MockPatroni, 'dcs')
     def test_do_PATCH_config(self, mock_dcs):
         config = {'postgresql': {'use_slots': False, 'use_pg_rewind': True, 'parameters': {'wal_level': 'logical'}}}

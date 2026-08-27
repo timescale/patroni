@@ -625,6 +625,10 @@ class RestApiHandler(BaseHTTPRequestHandler):
             * ``patroni_pending_restart``: ``1`` if this PostgreSQL node is pending a restart, else ``0``;
             * ``patroni_is_paused``: ``1`` if Patroni is in maintenance node, else ``0``.
 
+        If the REST API is running in HTTPS mode the response will also have the following:
+
+            * ``patroni_restapi_certificate_expiry``: epoch timestamp when the REST API certificate expires.
+
         For PostgreSQL v9.6+ the response will also have the following:
 
             * ``patroni_postgres_streaming``: 1 if Postgres is streaming from another node, else ``0``;
@@ -769,6 +773,12 @@ class RestApiHandler(BaseHTTPRequestHandler):
         metrics.append("# HELP patroni_failover_priority Failover priority of this node.")
         metrics.append("# TYPE patroni_failover_priority gauge")
         metrics.append("patroni_failover_priority{0} {1}".format(labels, patroni.failover_priority))
+
+        if self.server.ssl_not_after is not None:
+            metrics.append("# HELP patroni_restapi_certificate_expiry Epoch timestamp when the REST API"
+                           " certificate expires.")
+            metrics.append("# TYPE patroni_restapi_certificate_expiry gauge")
+            metrics.append("patroni_restapi_certificate_expiry{0} {1}".format(labels, self.server.ssl_not_after))
 
         self.write_response(200, '\n'.join(metrics) + '\n', content_type='text/plain')
 
