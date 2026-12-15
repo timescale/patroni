@@ -25,7 +25,8 @@ import time
 from collections import OrderedDict
 from json import JSONDecoder
 from shlex import split
-from typing import Any, Callable, cast, Dict, Iterator, List, Mapping, Optional, Tuple, Type, TYPE_CHECKING, Union
+from typing import Any, Callable, cast, Dict, Iterator, List, \
+    Mapping, NamedTuple, Optional, Tuple, Type, TYPE_CHECKING, Union
 
 from dateutil import tz
 from urllib3.response import HTTPResponse
@@ -46,6 +47,14 @@ DEC_RE = re.compile(r'^[-+]?(0|[1-9][0-9]*)')
 HEX_RE = re.compile(r'^[-+]?0x[0-9a-fA-F]+')
 DBL_RE = re.compile(r'^[-+]?[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?')
 WHITESPACE_RE = re.compile(r'[ \t\n\r]*', re.VERBOSE | re.MULTILINE | re.DOTALL)
+
+
+class LiveMemberLSNs(NamedTuple):
+    """Container for live WAL metrics collected outside of the DCS."""
+
+    lsn: Optional[int] = None
+    receive_lsn: Optional[int] = None
+    replay_lsn: Optional[int] = None
 
 
 def get_conversion_table(base_unit: str) -> Dict[str, Dict[str, Union[int, float]]]:
@@ -947,10 +956,13 @@ def iter_response_objects(response: HTTPResponse) -> Iterator[Dict[str, Any]]:
         prev = chunk[idx:]
 
 
-def cluster_as_json(cluster: 'Cluster') -> Dict[str, Any]:
+def cluster_as_json(cluster: 'Cluster', live_status: Optional[Dict[str, LiveMemberLSNs]] = None) -> Dict[str, Any]:
     """Get a JSON representation of *cluster*.
 
     :param cluster: the :class:`~patroni.dcs.Cluster` object to be parsed as JSON.
+    :param live_status: optional mapping of member names to live replication metrics (``lsn``, ``receive_lsn``,
+        ``replay_lsn``) gathered outside of the DCS. When provided, these values override the corresponding DCS
+        properties when rendering replica lag information.
 
     :returns: JSON representation of *cluster*.
 
@@ -968,6 +980,7 @@ def cluster_as_json(cluster: 'Cluster') -> Dict[str, Any]:
             * ``pending_restart``: ``True`` if PostgreSQL is pending to be restarted;
             * ``scheduled_restart``: scheduled restart timestamp, if any;
             * ``tags``: any tags that were set for this member;
+            * ``last_modified``: ISO 8601 timestamp when the member last updated its DCS entry;
             * ``lsn``: current WAL position. See :meth:`Postgresql._wal_position`
             * ``receive_lsn``: receive LSN (``pg_catalog.pg_last_(xlog|wal)_receive_(location|lsn)()``),
                 if applicable;
@@ -976,6 +989,7 @@ def cluster_as_json(cluster: 'Cluster') -> Dict[str, Any]:
             * ``lag``: replication lag for ``lsn``, if applicable;
             * ``receive_lag``: lag of the receive LSN;
             * ``replay_lag``: lag of the replay LSN;
+            * ``lsn_source``: ``live`` if LSN values were derived from a live poll, else ``dcs``;
 
         * ``pause``: ``True`` if cluster is in maintenance mode;
         * ``scheduled_switchover``: if a switchover has been scheduled, then it contains this entry with these keys:
@@ -990,10 +1004,12 @@ def cluster_as_json(cluster: 'Cluster') -> Dict[str, Any]:
     config = global_config.from_cluster(cluster)
     leader_name = cluster.leader.name if cluster.leader else None
     cluster_lsn = cluster.status.last_lsn
+    live_status = live_status or {}
 
     ret: Dict[str, Any] = {'members': []}
     sync_role = 'quorum_standby' if config.is_quorum_commit_mode else 'sync_standby'
     for m in cluster.members:
+        live_entry = live_status.get(m.name)
         if m.name == leader_name:
             role = 'standby_leader' if config.is_standby_cluster else 'leader'
         elif config.is_synchronous_mode and cluster.sync.matches(m.name):
@@ -1008,14 +1024,19 @@ def cluster_as_json(cluster: 'Cluster') -> Dict[str, Any]:
             member['host'] = conn_kwargs['host']
             if conn_kwargs.get('port'):
                 member['port'] = int(conn_kwargs['port'])
-        optional_attributes = ('timeline', 'pending_restart', 'pending_restart_reason', 'scheduled_restart', 'tags')
+        optional_attributes = ('timeline', 'pending_restart', 'pending_restart_reason',
+                               'scheduled_restart', 'tags', 'site', 'last_modified')
         member.update({n: m.data[n] for n in optional_attributes if n in m.data})
 
         if m.name != leader_name:
+            member['lsn_source'] = 'live' if live_entry else 'dcs'
             for location in ('receive_', 'replay_', ''):
                 lsn_type, lag_type = f'{location}lsn', f'{location}lag'
 
-                lsn = getattr(m, lsn_type)
+                if live_entry:
+                    lsn = getattr(live_entry, lsn_type)
+                else:
+                    lsn = getattr(m, lsn_type)
                 if not lsn:
                     member[lsn_type] = member[lag_type] = 'unknown'
                 elif cluster_lsn >= lsn:
@@ -1038,6 +1059,8 @@ def cluster_as_json(cluster: 'Cluster') -> Dict[str, Any]:
             ret['scheduled_switchover']['from'] = cluster.failover.leader
         if cluster.failover.candidate:
             ret['scheduled_switchover']['to'] = cluster.failover.candidate
+        elif cluster.failover.site:
+            ret['scheduled_switchover']['to'] = 'site ' + cluster.failover.site
     return ret
 
 
@@ -1317,3 +1340,86 @@ def get_major_version(bin_dir: Optional[str] = None, bin_name: str = 'postgres')
     """
     full_version = get_postgres_version(bin_dir, bin_name)
     return re.sub(r'\.\d+$', '', full_version)
+
+
+def process_user_options(tool: str, options: Any,
+                         not_allowed_options: Tuple[str, ...],
+                         error_handler: Callable[[str], None]) -> List[str]:
+    """Format *options* in a list or dictionary format into command line long form arguments.
+
+    :Example:
+
+        The *options* can be defined as a dictionary of key, values to be converted into arguments:
+        >>> process_user_options('foo', {'foo': 'bar'}, (), print)
+        ['--foo=bar']
+
+        Or as a list of single string arguments
+        >>> process_user_options('foo', ['yes'], (), print)
+        ['--yes']
+
+        Or as a list of key, value options
+        >>> process_user_options('foo', [{'foo': 'bar'}], (), print)
+        ['--foo=bar']
+
+        Or a combination of single and key, values
+        >>> process_user_options('foo', ['yes', {'foo': 'bar'}], (), print)
+        ['--yes', '--foo=bar']
+
+        Options that contain spaces are passed as is to ``subprocess.call``
+        >>> process_user_options('foo', [{'foo': 'bar baz'}], (), print)
+        ['--foo=bar baz']
+
+        Options that are quoted will be unquoted, so the quotes aren't interpreted
+        literally by the postgres command
+        >>> process_user_options('foo', [{'foo': '"bar baz"'}], (), print)
+        ['--foo=bar baz']
+
+    .. note::
+        The *error_handler* is called when any of these conditions are met:
+
+        * Key, value dictionaries in the list form contains multiple keys.
+        * If a key is listed in *not_allowed_options*.
+        * If the options list is not in the required structure.
+
+    :param tool: The name of the tool used in error reports to *error_handler*
+    :param options: Options to parse as a list of key, values or single values, or a dictionary
+    :param not_allowed_options: List of keys that cannot be used in the list of key, value formatted options
+    :param error_handler: A function which will be called when an error condition is encountered
+    :returns: List of long form arguments to pass to the named tool
+    """
+    user_options: List[str] = []
+
+    def option_is_allowed(name: str) -> bool:
+        ret = name not in not_allowed_options
+        if not ret:
+            error_handler('{0} option for {1} is not allowed'.format(name, tool))
+        return ret
+
+    if isinstance(options, dict):
+        for key, val in cast(Dict[str, str], options).items():
+            if key and val and option_is_allowed(key):
+                user_options.append('--{0}={1}'.format(key, unquote(val)))
+    elif isinstance(options, list):
+        for opt in cast(List[Any], options):
+            if isinstance(opt, str):
+                # This if needs to be nested, otherwise we confuse the user by logging two errors -- one issued by
+                # option_is_allowed and another by the else clause below.
+                if option_is_allowed(opt):
+                    user_options.append('--{0}'.format(opt))
+            elif isinstance(opt, dict):
+                args = cast(Dict[str, Any], opt)
+                keys = list(args.keys())
+                if len(keys) == 1 and isinstance(args[keys[0]], str):
+                    # This if needs to be nested, otherwise we confuse the user by logging two errors -- one issued by
+                    # option_is_allowed and another by the else clause below.
+                    if option_is_allowed(keys[0]):
+                        user_options.append('--{0}={1}'.format(keys[0], unquote(args[keys[0]])))
+                else:
+                    error_handler('Error when parsing {0} key-value option {1}: only one key-value is allowed'
+                                  ' and value should be a string'.format(tool, args[keys[0]]))
+            else:
+                error_handler('Error when parsing {0} option {1}: value should be string value'
+                              ' or a single key-value pair'.format(tool, opt))
+    else:
+        error_handler('{0} options must be list or dict'.format(tool))
+    return user_options

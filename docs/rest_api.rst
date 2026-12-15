@@ -30,6 +30,7 @@ For all health check ``GET`` requests Patroni returns a JSON document with the s
 
 - ``GET /replica``: replica health check endpoint. It returns HTTP status code **200** only when the Patroni node is in the state ``running``, the role is ``replica`` and ``noloadbalance`` tag is not set.
 
+- ``GET /replica?replication_state=<required state>``: replica check endpoint. In addition to checks from ``replica``, it also checks if the replication state matches the required one. Mainly useful with ``replication_state=streaming``, to exclude replicas still catching up in archive recovery.
 - ``GET /replica?lag=<max-lag>``: replica check endpoint. In addition to checks from ``replica``, it also checks replication latency and returns status code **200** only when it is below specified value. The key cluster.last_leader_operation from DCS is used for Leader wal position and compute latency on replica for performance reasons. max-lag can be specified in bytes (integer) or in human readable values, for e.g. 16kB, 64MB, 1GB.
 
   - ``GET /replica?lag=1048576``
@@ -347,9 +348,15 @@ Retrieve the Patroni metrics in Prometheus format through the ``GET /metrics`` e
 	# HELP patroni_cluster_unlocked Value is 1 if the cluster is unlocked, 0 if locked.
 	# TYPE patroni_cluster_unlocked gauge
 	patroni_cluster_unlocked{scope="batman",name="patroni1"} 0
-	# HELP patroni_postgres_timeline Postgres timeline of this node (if running), 0 otherwise.
-	# TYPE patroni_postgres_timeline counter
+	# HELP patroni_failsafe_mode_is_active Value is 1 if failsafe mode is active, 0 otherwise.
+	# TYPE patroni_failsafe_mode_is_active gauge
 	patroni_failsafe_mode_is_active{scope="batman",name="patroni1"} 0
+	# HELP patroni_failsafe_mode_enabled Value is 1 if failsafe_mode is enabled, 0 otherwise.
+	# TYPE patroni_failsafe_mode_enabled gauge
+	patroni_failsafe_mode_enabled{scope="batman",name="patroni1"} 0
+	# HELP patroni_failsafe_member Value is 1 if this node is a member of failsafe, 0 otherwise.
+	# TYPE patroni_failsafe_member gauge
+	patroni_failsafe_member{scope="batman",name="patroni1"} 0
 	# HELP patroni_postgres_timeline Postgres timeline of this node (if running), 0 otherwise.
 	# TYPE patroni_postgres_timeline gauge
 	patroni_postgres_timeline{scope="batman",name="patroni1"} 24
@@ -366,6 +373,12 @@ Retrieve the Patroni metrics in Prometheus format through the ``GET /metrics`` e
 	# Values: 0=initdb, 1=initdb_failed, 2=custom_bootstrap, 3=custom_bootstrap_failed, 4=creating_replica, 5=running, 6=starting, 7=bootstrap_starting, 8=start_failed, 9=restarting, 10=restart_failed, 11=stopping, 12=stopped, 13=stop_failed, 14=crashed
 	# TYPE patroni_postgres_state gauge
 	patroni_postgres_state{scope="batman",name="patroni1"} 5
+	# HELP patroni_failover_priority Failover priority of this node.
+	# TYPE patroni_failover_priority gauge
+	patroni_failover_priority{scope="batman",name="patroni1"} 1
+	# HELP patroni_restapi_certificate_expiry Epoch timestamp when the REST API certificate expires.
+	# TYPE patroni_restapi_certificate_expiry gauge
+	patroni_restapi_certificate_expiry{scope="batman",name="patroni1"} 1788336638
 
 PostgreSQL State Values
 ^^^^^^^^^^^^^^^^^^^^^^^
@@ -432,7 +445,11 @@ The ``patroni_postgres_state`` metric provides a numeric representation of the c
 Cluster status endpoints
 ------------------------
 
-- The ``GET /cluster`` endpoint generates a JSON document describing the current cluster topology and state:
+- The ``GET /cluster`` endpoint generates a JSON document describing the current cluster topology and state. It also
+  accepts an optional ``?live=1`` (or any true-ish value) query parameter, which tells Patroni to poll each member for
+  live lag information (falling back to the DCS for members that do not respond). Each replica entry carries an
+  ``lsn_source`` flag showing whether its LSN-derived metrics were pulled live or from the DCS. Clusters with no replicas skip
+  the poll automatically.
 
 .. code-block:: bash
 
@@ -449,7 +466,8 @@ Cluster status endpoints
           "timeline": 5,
           "tags": {
             "clonefrom": true
-          }
+          },
+          "last_modified": "2024-09-09T12:00:00+00:00"
         },
         {
           "name": "patroni2",
@@ -467,7 +485,8 @@ Cluster status endpoints
           "replay_lag": 0,
           "replay_lsn": "0/4000060",
           "lag": 0,
-          "lsn": "0/4000060"
+          "lsn": "0/4000060",
+          "last_modified": "2024-09-09T12:00:05+00:00"
         }
       ],
       "scope": "demo",
@@ -480,6 +499,10 @@ Cluster status endpoints
 
 
 - The ``GET /history`` endpoint provides a view on the history of cluster switchovers/failovers. The format is very similar to the content of history files in the ``pg_wal`` directory. The only difference is the timestamp field showing when the new timeline was created.
+
+Each member entry in the ``members`` array also contains a ``last_modified`` attribute indicating when that node last
+successfully updated its information in the DCS. It is useful for identifying stale ``xlog_location`` values when
+``xlog_cache_ttl`` defers WAL-only writes.
 
 .. code-block:: bash
 
@@ -664,7 +687,7 @@ Switchover
 
 When calling ``/switchover`` endpoint a candidate can be specified but is not required, in contrast to ``/failover`` endpoint. If a candidate is not provided, all the eligible nodes of the cluster will participate in the leader race after the leader stepped down.
 
-In the JSON body of the ``POST`` request you must specify the ``leader`` field. The ``candidate`` and the ``scheduled_at`` fields are optional and can be used to schedule a switchover at a specific time.
+In the JSON body of the ``POST`` request you must specify the ``leader`` field. The ``candidate`` and ``scheduled_at`` fields are optional, and the optional ``site`` field can be used to restrict the promotion target to members from a specific site instead of choosing an individual candidate. If a ``candidate`` is specified, the ``site`` value is ignored.
 
 Depending on the situation, requests might return different HTTP status codes and bodies. Status code **200** is returned when the switchover or failover successfully completed. If the switchover was successfully scheduled, Patroni will return HTTP status code **202**. In case something went wrong, the error status code (one of **400**, **412**, or **503**) will be returned with some details in the response body.
 
@@ -701,7 +724,7 @@ Failover
 
 ``/failover`` endpoint can be used to perform a manual failover when there are no healthy nodes (e.g. to an asynchronous standby if all synchronous standbys are not healthy enough to promote). However there is no requirement for a cluster not to have leader - failover can also be run on a healthy cluster.
 
-In the JSON body of the ``POST`` request you must specify the ``candidate`` field. If the ``leader`` field is specified, a switchover is triggered instead.
+In the JSON body of the ``POST`` request you must specify the ``candidate`` field. If the ``leader`` field is specified, a switchover is triggered instead. Unlike switchover, failover always requires a specific candidate and cannot be expressed with a ``site`` value.
 
 **Example:**
 
@@ -734,6 +757,9 @@ In the JSON body of the ``POST`` request you must specify the ``candidate`` fiel
    * - Can be run in pause
      - yes
      - yes (only to a specific candidate)
+   * - Can be restricted to a site
+     - no
+     - yes
    * - Can be scheduled
      - no
      - yes (if not in pause)

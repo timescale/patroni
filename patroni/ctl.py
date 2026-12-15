@@ -29,7 +29,7 @@ import time
 from collections import defaultdict
 from contextlib import contextmanager
 from enum import Enum
-from typing import Any, Dict, Generator, Iterator, List, Optional, Tuple, TYPE_CHECKING, Union
+from typing import Any, cast, Dict, Generator, Iterator, List, Optional, Tuple, TYPE_CHECKING, Union
 from urllib.parse import urlparse
 
 import click
@@ -64,10 +64,10 @@ from . import global_config
 from .config import Config
 from .dcs import AbstractDCS, Cluster, get_dcs as _get_dcs, Leader, Member
 from .exceptions import PatroniException
-from .postgresql.misc import postgres_version_to_int, PostgresqlRole, PostgresqlState
+from .postgresql.misc import parse_lsn, postgres_version_to_int, PostgresqlRole, PostgresqlState
 from .postgresql.mpp import get_mpp
 from .request import PatroniRequest
-from .utils import cluster_as_json, patch_config, polling_loop
+from .utils import cluster_as_json, LiveMemberLSNs, patch_config, polling_loop
 from .version import __version__
 
 CONFIG_DIR_PATH = click.get_app_dir('patroni')
@@ -316,6 +316,7 @@ option_default_citus_group = click.option('--group', required=False, type=int, h
                                           default=lambda: _get_configuration().get('citus', {}).get('group'))
 option_citus_group = click.option('--group', required=False, type=int, help='Citus group')
 role_choice = click.Choice([role.value for role in CtlPostgresqlRole])
+option_site = click.option('--site', help='Filter members by site', required=False, type=str, default=None)
 
 
 @click.group(cls=click.Group)
@@ -401,7 +402,8 @@ def get_dcs(scope: str, group: Optional[int]) -> AbstractDCS:
 
 
 def request_patroni(member: Member, method: str = 'GET',
-                    endpoint: Optional[str] = None, data: Optional[Any] = None) -> urllib3.response.HTTPResponse:
+                    endpoint: Optional[str] = None, data: Optional[Any] = None,
+                    **kwargs: Any) -> urllib3.response.HTTPResponse:
     """Perform a request to Patroni REST API.
 
     :param member: DCS member, used to get the base URL of its REST API server.
@@ -415,7 +417,52 @@ def request_patroni(member: Member, method: str = 'GET',
     request_executor = ctx.obj.get('__request_patroni')
     if not request_executor:
         request_executor = ctx.obj['__request_patroni'] = PatroniRequest(_get_configuration())
-    return request_executor(member, method, endpoint, data)
+    return request_executor(member, method, endpoint, data, **kwargs)
+
+
+def _parse_lsn_value(value: Any) -> Optional[int]:
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        value = value.strip()
+        if not value or value.lower() == 'unknown':
+            return None
+        try:
+            return parse_lsn(value)
+        except Exception:
+            logging.debug('Failed to parse LSN value "%s"', value)
+    return None
+
+
+def fetch_live_status(cluster: Cluster, live_requested: bool) -> Optional[Dict[str, LiveMemberLSNs]]:
+    if not live_requested:
+        return None
+    for member in get_all_members_leader_first(cluster):
+        pool_logger = logging.getLogger('urllib3.connectionpool')
+        prev_level = pool_logger.level
+        pool_logger.setLevel(logging.ERROR)
+        try:
+            response = request_patroni(member, endpoint='cluster?live=1')
+            if getattr(response, 'status', 0) >= 400:
+                logging.debug('Live /cluster request to %s returned status %s',
+                              member.name, getattr(response, 'status', None))
+                continue
+            payload = json.loads(response.data.decode('utf-8'))
+            live_map: Dict[str, LiveMemberLSNs] = {}
+            for entry in payload.get('members', []):
+                metrics = LiveMemberLSNs(
+                    _parse_lsn_value(entry.get('lsn')),
+                    _parse_lsn_value(entry.get('receive_lsn')),
+                    _parse_lsn_value(entry.get('replay_lsn')))
+                if any((metrics.lsn, metrics.receive_lsn, metrics.replay_lsn)):
+                    live_map[entry.get('name')] = metrics
+            if live_map:
+                return live_map
+        except Exception as e:
+            logging.debug('Failed to fetch live /cluster view from %s: %s', member.name, e)
+        finally:
+            pool_logger.setLevel(prev_level)
+    return None
 
 
 def print_output(columns: Optional[List[str]], rows: List[List[Any]], alignment: Optional[Dict[str, str]] = None,
@@ -1251,8 +1298,8 @@ def reinit(cluster_name: str, group: Optional[int], member_names: List[str], for
                 wait_on_members.remove(member)
 
 
-def _do_failover_or_switchover(action: str, cluster_name: str, group: Optional[int], candidate: Optional[str],
-                               force: bool, switchover_leader: Optional[str] = None,
+def _do_failover_or_switchover(action: str, cluster_name: str, group: Optional[int], site: Optional[str],
+                               candidate: Optional[str], force: bool, switchover_leader: Optional[str] = None,
                                switchover_scheduled: Optional[str] = None) -> None:
     """Perform a failover or a switchover operation in the cluster.
 
@@ -1274,6 +1321,7 @@ def _do_failover_or_switchover(action: str, cluster_name: str, group: Optional[i
 
     :raises:
         :class:`PatroniCtlException`: if:
+            * both *candidate* and *site* are provided; or
             * Patroni is running on a Citus cluster, but no *group* was specified; or
             * a switchover was requested by the cluster has no leader; or
             * *switchover_leader* does not match the current leader of the cluster; or
@@ -1285,6 +1333,9 @@ def _do_failover_or_switchover(action: str, cluster_name: str, group: Optional[i
             * trying to schedule a switchover in a cluster that is in maintenance mode; or
             * user aborts the operation.
     """
+    if candidate is not None and site is not None:
+        raise PatroniCtlException('--candidate and --site are mutually exclusive options')
+
     dcs = get_dcs(cluster_name, group)
     cluster = dcs.get_cluster()
     click.echo('Current cluster topology')
@@ -1316,8 +1367,13 @@ def _do_failover_or_switchover(action: str, cluster_name: str, group: Optional[i
         if cluster_leader != switchover_leader:
             raise PatroniCtlException(f'Member {switchover_leader} is not the leader of cluster {cluster_name}')
 
+    site_names = set(m.site for m in cluster.members if m.site)
+    if site and site not in site_names:
+        raise PatroniCtlException(f'Site {site} does not exist in cluster {cluster_name}')
+
+    candidates = [m for m in cluster.members if m.site == site] if site else cluster.members
     # excluding members with nofailover tag
-    candidate_names = [str(m.name) for m in cluster.members if m.name != cluster_leader and not m.nofailover]
+    candidate_names = [str(m.name) for m in candidates if m.name != cluster_leader and not m.nofailover]
     # We sort the names for consistent output to the client
     candidate_names.sort()
 
@@ -1334,8 +1390,9 @@ def _do_failover_or_switchover(action: str, cluster_name: str, group: Optional[i
         if candidate == cluster_leader:
             raise PatroniCtlException(
                 f'Member {candidate} is already the leader of cluster {cluster_name}')
+        location = f'site {site} of cluster {cluster_name}' if site else f'cluster {cluster_name}'
         raise PatroniCtlException(
-            f'Member {candidate} does not exist in cluster {cluster_name} or is tagged as nofailover')
+            f'Member {candidate} does not exist in {location} or is tagged as nofailover')
 
     if all((not force,
             action == 'failover',
@@ -1365,12 +1422,20 @@ def _do_failover_or_switchover(action: str, cluster_name: str, group: Optional[i
         failover_value['leader'] = switchover_leader
     if scheduled_at_str:
         failover_value['scheduled_at'] = scheduled_at_str
+    if site and action != 'failover':
+        failover_value['site'] = site
 
     logging.debug(failover_value)
 
-    # By now we have established that the leader exists and the candidate exists
     if not force:
         demote_msg = f', demoting current leader {cluster_leader}' if cluster_leader else ''
+        current_site = cluster.status.current_site
+        if candidate:
+            candidate_site = cast(Member, cluster.get_member(candidate, False)).site
+            if current_site and candidate_site and current_site != candidate_site:
+                demote_msg += f' in site {current_site} and switching to site {candidate_site}'
+        elif site and current_site and site != current_site:
+            demote_msg += f' in site {current_site} and switching to site {site}'
         if scheduled_at_str:
             # only switchover can be scheduled
             if not click.confirm(f'Are you sure you want to schedule switchover of cluster '
@@ -1378,7 +1443,7 @@ def _do_failover_or_switchover(action: str, cluster_name: str, group: Optional[i
                 # action as a var to catch a regression in the tests
                 raise PatroniCtlException('Aborting scheduled ' + action)
         else:
-            if not click.confirm(f'Are you sure you want to {action} cluster {cluster_name}{demote_msg}?'):
+            if not click.confirm(f'Are you sure you want to perform {action} in cluster {cluster_name}{demote_msg}?'):
                 raise PatroniCtlException('Aborting ' + action)
 
     r = None
@@ -1398,13 +1463,15 @@ def _do_failover_or_switchover(action: str, cluster_name: str, group: Optional[i
             logging.debug(cluster)
             click.echo('{0} {1}'.format(timestamp(), r.data.decode('utf-8')))
         else:
-            click.echo('{0} failed, details: {1}, {2}'.format(action.title(), r.status, r.data.decode('utf-8')))
+            details = r.data.decode('utf-8')
+            result = 'result unknown' if 'status unknown' in details.lower() else 'failed'
+            click.echo('{0} {1}, details: {2}, {3}'.format(action.title(), result, r.status, details))
             return
     except Exception:
         logging.exception(r)
         logging.warning('Failing over to DCS')
         click.echo('{0} Could not {1} using Patroni api, falling back to DCS'.format(timestamp(), action))
-        dcs.manual_failover(switchover_leader, candidate, scheduled_at=scheduled_at)
+        dcs.manual_failover(switchover_leader, candidate, site, scheduled_at=scheduled_at)
 
     output_members(cluster, cluster_name, group=group)
 
@@ -1412,9 +1479,11 @@ def _do_failover_or_switchover(action: str, cluster_name: str, group: Optional[i
 @ctl.command('failover', help='Failover to a replica')
 @arg_cluster_name
 @option_citus_group
+@option_site
 @click.option('--candidate', help='The name of the candidate', default=None)
 @option_force
-def failover(cluster_name: str, group: Optional[int], candidate: Optional[str], force: bool) -> None:
+def failover(cluster_name: str, group: Optional[int], site: Optional[str],
+             candidate: Optional[str], force: bool) -> None:
     """Process ``failover`` command of ``patronictl`` utility.
 
     Perform a failover operation immediately in the cluster.
@@ -1428,18 +1497,19 @@ def failover(cluster_name: str, group: Optional[int], candidate: Optional[str], 
     :param candidate: name of a standby member to be promoted. Nodes that are tagged with ``nofailover`` cannot be used.
     :param force: perform the failover or switchover without asking for confirmations.
     """
-    _do_failover_or_switchover('failover', cluster_name, group, candidate, force)
+    _do_failover_or_switchover('failover', cluster_name, group, site, candidate, force)
 
 
 @ctl.command('switchover', help='Switchover to a replica')
 @arg_cluster_name
 @option_citus_group
+@option_site
 @click.option('--leader', '--primary', 'leader', help='The name of the current leader', default=None)
 @click.option('--candidate', help='The name of the candidate', default=None)
 @click.option('--scheduled', help='Timestamp of a scheduled switchover in unambiguous format (e.g. ISO 8601)',
               default=None)
 @option_force
-def switchover(cluster_name: str, group: Optional[int], leader: Optional[str],
+def switchover(cluster_name: str, group: Optional[int], site: Optional[str], leader: Optional[str],
                candidate: Optional[str], force: bool, scheduled: Optional[str]) -> None:
     """Process ``switchover`` command of ``patronictl`` utility.
 
@@ -1457,7 +1527,7 @@ def switchover(cluster_name: str, group: Optional[int], leader: Optional[str],
     :param force: perform the switchover without asking for confirmations.
     :param scheduled: timestamp when the switchover should be scheduled to occur. If ``now`` perform immediately.
     """
-    _do_failover_or_switchover('switchover', cluster_name, group, candidate, force, leader, scheduled)
+    _do_failover_or_switchover('switchover', cluster_name, group, site, candidate, force, leader, scheduled)
 
 
 def generate_topology(level: int, member: Dict[str, Any],
@@ -1560,12 +1630,15 @@ def get_cluster_service_info(cluster: Dict[str, Any]) -> List[str]:
 
 
 def output_members(cluster: Cluster, name: str, extended: bool = False,
-                   fmt: str = 'pretty', group: Optional[int] = None) -> None:
+                   fmt: str = 'pretty', group: Optional[int] = None, site: Optional[str] = None,
+                   live_status: Optional[Dict[str, LiveMemberLSNs]] = None,
+                   live_requested: bool = False) -> None:
     """Print information about the Patroni cluster and its members.
 
     Information is printed to console through :func:`print_output`, and contains:
 
         * ``Cluster``: name of the Patroni cluster, as per ``scope`` configuration;
+        * ``Site``: site of the Patroni node, as per ``site`` configuration;
         * ``Member``: name of the Patroni node, as per ``name`` configuration;
         * ``Host``: hostname (or IP) and port, as per ``postgresql.listen`` configuration;
         * ``Role``: ``Leader``, ``Standby Leader``, ``Sync Standby`` or ``Replica``;
@@ -1593,6 +1666,8 @@ def output_members(cluster: Cluster, name: str, extended: bool = False,
         ``topology`` nor ``pretty``, then complementary information gathered through :func:`get_cluster_service_info` is
         not printed.
     :param group: filter which Citus group we should get members from. If ``None`` get from all groups.
+    :param site: filter which site of the cluster we should get members from.  If ``None`` get from all sites.
+    :param live_status: optional mapping of member names to live LSN metrics gathered via the REST API.
     """
     rows: List[List[Any]] = []
     logging.debug(cluster)
@@ -1601,7 +1676,7 @@ def output_members(cluster: Cluster, name: str, extended: bool = False,
     columns = ['Cluster', 'Member', 'Host', 'Role', 'State', 'TL',
                'Receive LSN', 'Receive Lag', 'Replay LSN', 'Replay Lag']
 
-    clusters = {group or 0: cluster_as_json(cluster)}
+    clusters = {group or 0: cluster_as_json(cluster, live_status)}
 
     if is_citus_cluster():
         columns.insert(1, 'Group')
@@ -1609,10 +1684,20 @@ def output_members(cluster: Cluster, name: str, extended: bool = False,
             clusters.update({g: cluster_as_json(c) for g, c in cluster.workers.items()})
 
     all_members = [m for c in clusters.values() for m in c['members'] if 'host' in m]
+    show_lsn_source = live_requested
+
+    if extended:
+        columns.append('Last modified')
 
     for c in ('Pending restart', 'Pending restart reason', 'Scheduled restart', 'Tags'):
         if extended or any(m.get(c.lower().replace(' ', '_')) for m in all_members):
             columns.append(c)
+    if show_lsn_source:
+        columns.append('LSN Source')
+
+    cluster_sites = set(m.get('site') for m in all_members)
+    if len(cluster_sites) > 1:
+        columns.insert(1, 'Site')
 
     # Show Host as 'host:port' if somebody is running on non-standard port or two nodes are running on the same host
     append_port = any('port' in m and m['port'] != 5432 for m in all_members) or\
@@ -1622,6 +1707,9 @@ def output_members(cluster: Cluster, name: str, extended: bool = False,
     for g, c in sorted(clusters.items()):
         for member in sort(c['members']):
             logging.debug(member)
+
+            if site and member.get('site') != site:
+                continue
 
             def format_diff(param: str, values: Dict[str, str], hide_long: bool):
                 full_diff = param + ': ' + values['old_value'] + '->' + values['new_value']
@@ -1650,7 +1738,10 @@ def output_members(cluster: Cluster, name: str, extended: bool = False,
                           receive_lag=receive_lag, replay_lag=replay_lag,
                           receive_lsn=receive_lsn, replay_lsn=replay_lsn,
                           pending_restart='*' if member.get('pending_restart') else '',
-                          pending_restart_reason=restart_reason)
+                          pending_restart_reason=restart_reason,
+                          site=member.get('site', ''))
+            if show_lsn_source:
+                member['lsn_source'] = member.get('lsn_source', 'dcs')
 
             if append_port and member['host'] and member.get('port'):
                 member['host'] = ':'.join([member['host'], str(member['port'])])
@@ -1670,11 +1761,15 @@ def output_members(cluster: Cluster, name: str, extended: bool = False,
         title = 'Cluster'
         title_details = f' ({initialize})'
 
-    title = f' {title}: {name}{title_details} '
+    site = next(iter(cluster_sites)) if len(cluster_sites) == 1 else ''
+    site = f'Site: {site}, ' if site else ''
+    title = f' {site}{title}: {name}{title_details} '
     if fmt in ('pretty', 'topology'):
         columns[columns.index('Replay Lag')] = columns[columns.index('Receive Lag')] = 'Lag'
-    print_output(columns, rows,
-                 {'Group': 'r', 'Receive LSN': 'r', 'Replay LSN': 'r', 'Lag': 'r', 'TL': 'r'}, fmt, title)
+    alignment = {'Group': 'r', 'Receive LSN': 'r', 'Replay LSN': 'r', 'Lag': 'r', 'TL': 'r'}
+    if show_lsn_source:
+        alignment['LSN Source'] = 'l'
+    print_output(columns, rows, alignment, fmt, title)
 
     if fmt not in ('pretty', 'topology'):  # Omit service info when using machine-readable formats
         return
@@ -1692,11 +1787,15 @@ def output_members(cluster: Cluster, name: str, extended: bool = False,
 @option_citus_group
 @click.option('--extended', '-e', help='Show some extra information', is_flag=True)
 @click.option('--timestamp', '-t', 'ts', help='Print timestamp', is_flag=True)
+@option_site
+@click.option('--live', is_flag=True,
+              help='Ask Patroni REST API for live replica LSN data (falls back to DCS if unavailable)')
 @option_format
 @option_watch
 @option_watchrefresh
-def members(cluster_names: List[str], group: Optional[int], fmt: str,
-            watch: Optional[int], w: bool, extended: bool, ts: bool) -> None:
+@click.pass_context
+def members(ctx: click.Context, cluster_names: List[str], group: Optional[int], fmt: str,
+            watch: Optional[int], w: bool, extended: bool, ts: bool, site: Optional[str], live: bool) -> None:
     """Process ``list`` command of ``patronictl`` utility.
 
     Print information about the Patroni cluster through :func:`output_members`.
@@ -1710,7 +1809,9 @@ def members(cluster_names: List[str], group: Optional[int], fmt: str,
     :param extended: if extended information should be printed. See ``extended`` argument of :func:`output_members` for
         more details.
     :param ts: if timestamp should be included in the output.
+    :param live: if ``True`` prefer live LSN data from the REST API when available.
     """
+    ctx.obj['__list_live'] = live
     config = _get_configuration()
     if not cluster_names:
         if 'scope' in config:
@@ -1724,9 +1825,11 @@ def members(cluster_names: List[str], group: Optional[int], fmt: str,
 
         for cluster_name in cluster_names:
             dcs = get_dcs(cluster_name, group)
-
             cluster = dcs.get_cluster()
-            output_members(cluster, cluster_name, extended, fmt, group)
+            live_flag = ctx.obj.get('__list_live', False)
+            live_status = fetch_live_status(cluster, live_flag)
+            output_members(cluster, cluster_name, extended, fmt, group, site,
+                           live_status=live_status, live_requested=live_flag)
 
 
 @ctl.command('topology', help='Prints ASCII topology for given cluster')
@@ -1811,7 +1914,7 @@ def flush(cluster_name: str, group: Optional[int],
 
         logging.warning('Failing over to DCS')
         click.echo('{0} Could not find any accessible member of cluster {1}'.format(timestamp(), cluster_name))
-        dcs.manual_failover('', '', version=failover.version)
+        dcs.manual_failover('', '', '', version=failover.version)
 
 
 def wait_until_pause_is_applied(dcs: AbstractDCS, paused: bool, old_cluster: Cluster) -> None:

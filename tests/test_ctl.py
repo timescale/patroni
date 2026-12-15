@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 import unittest
@@ -32,7 +33,7 @@ from patroni.dcs import Cluster, Failover
 from patroni.postgresql.config import get_param_diff
 from patroni.postgresql.mpp import get_mpp
 from patroni.psycopg import OperationalError
-from patroni.utils import tzutc
+from patroni.utils import LiveMemberLSNs, tzutc
 
 from . import MockConnect, MockCursor, MockResponse, psycopg_connect
 from .test_etcd import etcd_read, socket_getaddrinfo
@@ -129,7 +130,7 @@ class TestCtl(unittest.TestCase):
         with click.Context(click.Command('list')) as ctx:
             ctx.obj = {'__config': {}, '__mpp': get_mpp({})}
             scheduled_at = datetime.now(tzutc) + timedelta(seconds=600)
-            cluster = get_cluster_initialized_with_leader(Failover(1, 'foo', 'bar', scheduled_at))
+            cluster = get_cluster_initialized_with_leader(Failover(1, 'foo', 'bar', scheduled_at, None))
             del cluster.members[1].data['conn_url']
             cluster.members[1].data['replication_state'] = 'streaming'
             cluster.members[1].data['xlog_location'] = 3
@@ -145,6 +146,16 @@ class TestCtl(unittest.TestCase):
                                  'abc\tother\t\tReplica\tstreaming\t\t0/3\t0\tunknown\t')
                 self.assertEqual(mock_echo.call_args_list[1][0][0],
                                  'abc\tfoo\t\tReplica\tin archive recovery\t\tunknown\t\t0/3\t0')
+
+                cluster = get_cluster_initialized_with_leader()
+                mock_echo.reset_mock()
+                self.assertIsNone(output_members(cluster, name='abc', site='foo', fmt='tsv'))
+                self.assertEqual(len(mock_echo.call_args_list), 1)
+
+                mock_echo.reset_mock()
+                cluster = get_cluster_initialized_with_leader(Failover(1, 'foo', None, scheduled_at, 'dc2'))
+                self.assertIsNone(output_members(cluster, name='abc'))
+                self.assertIn('to: site dc2', mock_echo.call_args_list[1][0][0])
 
     @patch('patroni.dcs.AbstractDCS.set_failover_value', Mock())
     def test_switchover(self):
@@ -211,8 +222,8 @@ class TestCtl(unittest.TestCase):
 
         # Errors while sending Patroni REST API request
         with patch('patroni.ctl.request_patroni', Mock(side_effect=Exception)):
-            result = self.runner.invoke(ctl, ['switchover', 'dummy', '--group', '0'],
-                                        input='leader\nother\n2300-01-01T12:23:00\ny')
+            result = self.runner.invoke(ctl, ['switchover', 'dummy', '--group', '0', '--site', 'dc1'],
+                                        input='leader\n\n2300-01-01T12:23:00\ny')
             self.assertIn('falling back to DCS', result.output)
 
         with patch('patroni.ctl.request_patroni') as mock_api_request:
@@ -224,6 +235,12 @@ class TestCtl(unittest.TestCase):
             mock_api_request.return_value.data = b'Server does not support this operation'
             result = self.runner.invoke(ctl, ['switchover', 'dummy', '--group', '0'], input='leader\nother\n\ny')
             self.assertIn('Switchover failed', result.output)
+
+            mock_api_request.return_value.status = 503
+            mock_api_request.return_value.data = b'Switchover status unknown after 20 seconds'
+            result = self.runner.invoke(ctl, ['switchover', 'dummy', '--group', '0'], input='leader\nother\n\ny')
+            self.assertIn('Switchover result unknown, details: 503, Switchover status unknown after 20 seconds',
+                          result.output)
 
         # No members available
         with patch('patroni.dcs.AbstractDCS.get_cluster',
@@ -243,11 +260,41 @@ class TestCtl(unittest.TestCase):
         self.assertEqual(result.exit_code, 1)
         self.assertIn('For Citus clusters the --group must me specified', result.output)
 
+        # --candidate + --site
+        result = self.runner.invoke(ctl, ['switchover', 'dummy',
+                                          '--candidate', 'other', '--site', 'site', '--group', '0'], input='\n')
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn('--candidate and --site are mutually exclusive options', result.output)
+
+        # does not exist
+        result = self.runner.invoke(ctl, ['switchover', 'dummy', '--site', 'site', '--group', '0'], input='\n')
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn('Site site does not exist in cluster dummy', result.output)
+
+        # cross-site
+        cluster = get_cluster_initialized_with_leader()
+        cluster.members[1].data['site'] = 'dc2'
+        with patch('patroni.dcs.AbstractDCS.get_cluster', Mock(return_value=cluster)):
+            result = self.runner.invoke(ctl, ['switchover', 'dummy', '--group', '0', '--site', 'dc2'],
+                                        input='leader\nother\n\ny')
+            self.assertEqual(result.exit_code, 0)
+            self.assertIn('demoting current leader leader in site dc1 and switching to site dc2', result.output)
+
+            result = self.runner.invoke(ctl, ['switchover', 'dummy', '--group', '0', '--site', 'dc2'],
+                                        input='leader\n\n\ny')
+            self.assertEqual(result.exit_code, 0)
+            self.assertIn('demoting current leader leader in site dc1 and switching to site dc2', result.output)
+
     @patch('patroni.dcs.AbstractDCS.set_failover_value', Mock())
     def test_failover(self):
         # No candidate specified
         result = self.runner.invoke(ctl, ['failover', 'dummy'], input='0\n\n')
         self.assertIn('Failover could be performed only to a specific candidate', result.output)
+
+        # Site specified
+        with patch('patroni.ctl.request_patroni') as mock_request:
+            result = self.runner.invoke(ctl, ['failover', 'dummy', '--site', 'dc1', '--group', '0'], input='other\ny')
+            self.assertNotIn('site', mock_request.call_args_list[0][0][3])
 
         # Candidate is the same as the leader
         result = self.runner.invoke(ctl, ['failover', 'dummy', '--group', '0'], input='leader\n')
@@ -499,17 +546,18 @@ class TestCtl(unittest.TestCase):
     def test_members(self):
         result = self.runner.invoke(ctl, ['list'])
         assert '127.0.0.1' in result.output
+        assert 'Last modified' not in result.output
         assert result.exit_code == 0
-        assert 'Citus cluster: alpha -' in result.output
+        assert ' Site: dc1, Citus cluster: alpha ' in result.output
 
         result = self.runner.invoke(ctl, ['list', '--group', '0'])
-        assert 'Citus cluster: alpha (group: 0, 12345678901) -' in result.output
+        assert ' Site: dc1, Citus cluster: alpha (group: 0, 12345678901) -' in result.output
 
         config = get_default_config()
         del config['citus']
         with patch('patroni.ctl.load_config', Mock(return_value=config)):
             result = self.runner.invoke(ctl, ['list'])
-            assert 'Cluster: alpha (12345678901) -' in result.output
+            assert 'Site: dc1, Cluster: alpha (12345678901) -' in result.output
 
         with patch('patroni.ctl.load_config', Mock(return_value={})):
             self.runner.invoke(ctl, ['list'])
@@ -533,6 +581,56 @@ class TestCtl(unittest.TestCase):
         result = self.runner.invoke(ctl, ['list', 'dummy', '--extended', '--timestamp'])
         assert '2100' in result.output
         assert 'Scheduled restart' in result.output
+        assert 'Last modified' in result.output
+
+    def test_list_live_flag(self):
+        captured = []
+
+        def _capture(*args, **kwargs):
+            captured.append(click.get_current_context().obj.get('__list_live'))
+
+        with patch('patroni.ctl.output_members', side_effect=_capture):
+            result = self.runner.invoke(ctl, ['list', '--live'])
+        self.assertEqual(result.exit_code, 0)
+        self.assertTrue(captured and all(captured))
+
+    def test_list_live_fetches_rest(self):
+        payload = {'members': [{'name': 'other', 'lsn': '0/10', 'receive_lsn': '0/8', 'replay_lsn': '0/8'}]}
+        response = Mock(status=200, data=json.dumps(payload).encode('utf-8'))
+        with patch('patroni.ctl.request_patroni', Mock(return_value=response)) as req, \
+                patch('patroni.ctl.output_members') as output:
+            result = self.runner.invoke(ctl, ['list', '--live'])
+        self.assertEqual(result.exit_code, 0)
+        req.assert_called()
+        _, kwargs = output.call_args
+        self.assertIn('live_status', kwargs)
+        self.assertTrue(kwargs['live_status'])
+        self.assertTrue(kwargs.get('live_requested'))
+
+    def test_output_members_shows_lsn_source(self):
+        cluster = get_cluster_initialized_with_leader()
+        live_map = {'other': LiveMemberLSNs(lsn=5, receive_lsn=4, replay_lsn=3)}
+        with click.Context(click.Command('list')) as ctx:
+            ctx.obj = {'__config': {}, '__mpp': get_mpp({})}
+            with patch('click.echo') as mock_echo:
+                output_members(cluster, name='alpha', fmt='tsv', live_status=live_map, live_requested=True)
+        header = mock_echo.call_args_list[0][0][0]
+        self.assertIn('LSN Source', header)
+        replica_row = next(call[0][0] for call in mock_echo.call_args_list if 'other' in call[0][0])
+        self.assertIn('live', replica_row)
+        leader_row = next(call[0][0] for call in mock_echo.call_args_list if '\tleader\t' in call[0][0])
+        self.assertIn('dcs', leader_row)
+
+    def test_output_members_live_requested_without_data(self):
+        cluster = get_cluster_initialized_with_leader()
+        with click.Context(click.Command('list')) as ctx:
+            ctx.obj = {'__config': {}, '__mpp': get_mpp({})}
+            with patch('click.echo') as mock_echo:
+                output_members(cluster, name='alpha', fmt='tsv', live_requested=True)
+        header = mock_echo.call_args_list[0][0][0]
+        self.assertIn('LSN Source', header)
+        row = mock_echo.call_args_list[1][0][0]
+        self.assertIn('dcs', row)
 
     def test_list_standby_cluster(self):
         cluster = get_cluster_initialized_without_leader(leader=True, sync=('leader', 'other'))
@@ -554,10 +652,10 @@ class TestCtl(unittest.TestCase):
                                        'tags': {'replicatefrom': 'nonexistinghost'}}))
         with patch('patroni.dcs.AbstractDCS.get_cluster', Mock(return_value=cluster)):
             result = self.runner.invoke(ctl, ['topology', 'dummy'])
-            assert '+\n|     0 | leader          | 127.0.0.1:5435 | Leader  |' in result.output
-            assert '|\n|     0 | + other         | 127.0.0.1:5436 | Replica |' in result.output
-            assert '|\n|     0 |   + cascade     | 127.0.0.1:5437 | Replica |' in result.output
-            assert '|\n|     0 | + wrong_cascade | 127.0.0.1:5438 | Replica |' in result.output
+            assert '+\n| dc1  |     0 | leader          | 127.0.0.1:5435 | Leader  |' in result.output
+            assert '|\n| dc1  |     0 | + other         | 127.0.0.1:5436 | Replica |' in result.output
+            assert '|\n|      |     0 |   + cascade     | 127.0.0.1:5437 | Replica |' in result.output
+            assert '|\n|      |     0 | + wrong_cascade | 127.0.0.1:5438 | Replica |' in result.output
 
         with patch('patroni.dcs.AbstractDCS.get_cluster', Mock(return_value=get_cluster_initialized_without_leader())):
             result = self.runner.invoke(ctl, ['topology', 'dummy'])
@@ -583,7 +681,7 @@ class TestCtl(unittest.TestCase):
 
         scheduled_at = datetime.now(tzutc) + timedelta(seconds=600)
         with patch('patroni.dcs.AbstractDCS.get_cluster',
-                   Mock(return_value=get_cluster_initialized_with_leader(Failover(1, 'a', 'b', scheduled_at)))):
+                   Mock(return_value=get_cluster_initialized_with_leader(Failover(1, 'a', 'b', scheduled_at, None)))):
             result = self.runner.invoke(ctl, ['-k', 'flush', 'dummy', 'switchover'])
             assert result.output.startswith('Success: ')
 

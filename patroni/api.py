@@ -31,8 +31,8 @@ from .exceptions import PostgresConnectionException, PostgresException
 from .interrupt import Interrupter, interruptible_call, interruptible_reader, interruptible_writer, RequestInterrupted
 from .postgresql.misc import postgres_version_to_int, PostgresqlRole, PostgresqlState
 from .thread_pool import PatroniThreadPoolExecutor
-from .utils import cluster_as_json, deep_compare, enable_keepalive, getaddrinfo, parse_bool, \
-    parse_int, patch_config, Retry, RetryFailedError, split_host_port, tzutc, uri
+from .utils import cluster_as_json, deep_compare, enable_keepalive, getaddrinfo, LiveMemberLSNs, \
+    parse_bool, parse_int, patch_config, Retry, RetryFailedError, split_host_port, tzutc, uri
 
 logger = logging.getLogger(__name__)
 
@@ -227,6 +227,9 @@ class RestApiHandler(BaseHTTPRequestHandler):
             'scope': patroni.postgresql.scope,
             'name': patroni.postgresql.name
         }
+
+        if patroni.site:
+            response['site'] = patroni.site
         if patroni.scheduled_restart:
             response['scheduled_restart'] = patroni.scheduled_restart.copy()
             del response['scheduled_restart']['postmaster_start_time']
@@ -267,6 +270,8 @@ class RestApiHandler(BaseHTTPRequestHandler):
                     * ``lag``: only accept replication lag up to ``lag``. Accepts either an :class:`int`, which
                         represents lag in bytes, or a :class:`str` representing lag in human-readable format (e.g.
                         ``10MB``).
+                    * ``replication_state``: only return HTTP status ``200`` if the node's state matches the
+                        requested one (e.g. "streaming")
                     * Any custom parameter: will attempt to match them against node tags.
 
                 * HTTP status ``200``: if up and running as a standby and without ``noloadbalance`` tag.
@@ -332,8 +337,14 @@ class RestApiHandler(BaseHTTPRequestHandler):
             max_replica_lag = sys.maxsize
         is_lagging = leader_optime and leader_optime > replayed_location + max_replica_lag
 
+        wanted_replication_state = self.path_query.get('replication_state', [None])[0]
+        matches_replication_state = response.get('replication_state') == wanted_replication_state \
+            if wanted_replication_state else True
+
         replica_status_code = 200 if not patroni.noloadbalance and not is_lagging and \
-            response.get('role') == PostgresqlRole.REPLICA and response.get('state') == PostgresqlState.RUNNING else 503
+            response.get('role') == PostgresqlRole.REPLICA and \
+            response.get('state') == PostgresqlState.RUNNING and \
+            matches_replication_state else 503
 
         if not cluster and response.get('pause'):
             leader_status_code = 200 if response.get('role') in (PostgresqlRole.PRIMARY,
@@ -541,11 +552,58 @@ class RestApiHandler(BaseHTTPRequestHandler):
         Write an HTTP response with JSON content based on the output of :func:`~patroni.utils.cluster_as_json`, with
         HTTP status ``200`` and the JSON representation of the cluster topology.
         """
+        live_requested = parse_bool(self.path_query.get('live', [None])[0]) or False
         cluster = self.server.patroni.dcs.get_cluster()
+        live_map: Optional[Dict[str, LiveMemberLSNs]] = None
+        if live_requested:
+            if len(cluster.members) > 1:
+                live_map = self.get_live_member_lsns(cluster)
+            else:
+                logger.debug("/cluster live view skipped: single-member cluster")
 
-        response = cluster_as_json(cluster)
+        response = cluster_as_json(cluster, live_map)
         response['scope'] = self.server.patroni.postgresql.scope
         self._write_json_response(200, response)
+
+    @staticmethod
+    def _status_to_live_lsn(status: Dict[str, Any]) -> LiveMemberLSNs:
+        wal: Dict[str, Any] = status.get('wal') or status.get('xlog') or {}
+        receive = parse_int(wal.get('received_location'))
+        replay = parse_int(wal.get('replayed_location'))
+        location = parse_int(wal.get('location')) or replay or receive
+        return LiveMemberLSNs(location, receive, replay)
+
+    def get_live_member_lsns(self, cluster: Cluster) -> Dict[str, LiveMemberLSNs]:
+        """Collect live WAL metrics for local and remote members."""
+        live_map: Dict[str, LiveMemberLSNs] = {}
+        local_name = self.server.patroni.postgresql.name
+
+        try:
+            local_status = self._status_to_live_lsn(self.get_postgresql_status(True))
+            if any((local_status.lsn, local_status.receive_lsn, local_status.replay_lsn)):
+                live_map[local_name] = local_status
+        except Exception as e:  # pragma: no cover - defensive, tested via mocks
+            logger.debug("Failed to collect local live status: %s", e)
+
+        members = [m for m in cluster.members if m.name != local_name and m.api_url]
+        if not members:
+            return live_map
+
+        try:
+            statuses = self.server.patroni.ha.fetch_nodes_statuses(members)
+        except Exception as e:  # pragma: no cover - defensive; exercised via unit tests
+            logger.debug("Failed to collect remote live statuses: %s", e)
+            return live_map
+
+        for status in statuses:
+            member_name = status.member and status.member.name
+            if not member_name:
+                continue
+            if status.reachable and status.data:
+                converted = self._status_to_live_lsn(status.data)
+                if any((converted.lsn, converted.receive_lsn, converted.replay_lsn)):
+                    live_map[member_name] = converted
+        return live_map
 
     def do_GET_history(self) -> None:
         """Handle a ``GET`` request to ``/history`` path.
@@ -605,10 +663,18 @@ class RestApiHandler(BaseHTTPRequestHandler):
               ``15.2``;
             * ``patroni_cluster_unlocked``: ``1`` if no one holds the leader lock, else ``0``;
             * ``patroni_failsafe_mode_is_active``: ``1`` if ``failsafe_mode`` is currently active, else ``0``;
+            * ``patroni_failsafe_mode_enabled``: ``1`` if ``failsafe_mode`` is enabled in configuration, else ``0``;
+            * ``patroni_failsafe_member``: ``1`` if this node is a member of failsafe topology, else ``0``;
+            * ``patroni_failover_priority``: failover priority of this node (``0`` if ``nofailover`` is set, else value
+              of ``failover_priority`` tag, defaulting to ``1``);
             * ``patroni_postgres_timeline``: PostgreSQL timeline based on current WAL file name;
             * ``patroni_dcs_last_seen``: epoch timestamp when DCS was last contacted successfully;
             * ``patroni_pending_restart``: ``1`` if this PostgreSQL node is pending a restart, else ``0``;
             * ``patroni_is_paused``: ``1`` if Patroni is in maintenance node, else ``0``.
+
+        If the REST API is running in HTTPS mode the response will also have the following:
+
+            * ``patroni_restapi_certificate_expiry``: epoch timestamp when the REST API certificate expires.
 
         For PostgreSQL v9.6+ the response will also have the following:
 
@@ -714,6 +780,16 @@ class RestApiHandler(BaseHTTPRequestHandler):
         metrics.append("patroni_failsafe_mode_is_active{0} {1}"
                        .format(labels, int(postgres.get('failsafe_mode_is_active', 0))))
 
+        metrics.append("# HELP patroni_failsafe_mode_enabled Value is 1 if failsafe_mode is enabled, 0 otherwise.")
+        metrics.append("# TYPE patroni_failsafe_mode_enabled gauge")
+        metrics.append("patroni_failsafe_mode_enabled{0} {1}".format(labels, int(patroni.ha.is_failsafe_mode())))
+
+        failsafe = patroni.dcs.failsafe
+        is_failsafe_member = isinstance(failsafe, dict) and patroni.postgresql.name in failsafe
+        metrics.append("# HELP patroni_failsafe_member Value is 1 if this node is a member of failsafe, 0 otherwise.")
+        metrics.append("# TYPE patroni_failsafe_member gauge")
+        metrics.append("patroni_failsafe_member{0} {1}".format(labels, int(is_failsafe_member)))
+
         metrics.append("# HELP patroni_postgres_timeline Postgres timeline of this node (if running), 0 otherwise.")
         metrics.append("# TYPE patroni_postgres_timeline gauge")
         metrics.append("patroni_postgres_timeline{0} {1}".format(labels, postgres.get('timeline') or 0))
@@ -740,6 +816,16 @@ class RestApiHandler(BaseHTTPRequestHandler):
         current_state = postgres['state']
         state_value = current_state.index if isinstance(current_state, PostgresqlState) else -1
         metrics.append(f"patroni_postgres_state{labels} {state_value}")
+
+        metrics.append("# HELP patroni_failover_priority Failover priority of this node.")
+        metrics.append("# TYPE patroni_failover_priority gauge")
+        metrics.append("patroni_failover_priority{0} {1}".format(labels, patroni.failover_priority))
+
+        if self.server.ssl_not_after is not None:
+            metrics.append("# HELP patroni_restapi_certificate_expiry Epoch timestamp when the REST API"
+                           " certificate expires.")
+            metrics.append("# TYPE patroni_restapi_certificate_expiry gauge")
+            metrics.append("patroni_restapi_certificate_expiry{0} {1}".format(labels, self.server.ssl_not_after))
 
         self.write_response(200, '\n'.join(metrics) + '\n', content_type='text/plain')
 
@@ -1059,7 +1145,7 @@ class RestApiHandler(BaseHTTPRequestHandler):
         """
         failover = self.server.patroni.dcs.get_cluster().failover
         if failover and failover.scheduled_at:
-            if not self.server.patroni.dcs.manual_failover('', '', version=failover.version):
+            if not self.server.patroni.dcs.manual_failover('', '', '', version=failover.version):
                 return self.send_error(409)
             else:
                 data = "scheduled switchover deleted"
@@ -1131,15 +1217,17 @@ class RestApiHandler(BaseHTTPRequestHandler):
                     return 503, action.title() + ' failed'
             except Exception as e:
                 logger.debug('Exception occurred during polling %s result: %s', action, e)
-        return 503, action.title() + ' status unknown'
+        return 503, '{0} status unknown after {1} seconds; operation may still be in progress'.format(
+            action.title(), timeout * 2)
 
     def is_failover_possible(self, cluster: Cluster, leader: Optional[str], candidate: Optional[str],
-                             action: str) -> Optional[str]:
+                             site: Optional[str], action: str) -> Optional[str]:
         """Checks whether there are nodes that could take over after demoting the primary.
 
         :param cluster: the Patroni cluster.
         :param leader: name of the current Patroni leader.
         :param candidate: name of the Patroni node to be promoted.
+        :param site: name of the site to failover/switchover to.
         :param action: the action to be performed (``switchover`` or ``failover``).
 
         :returns: a string with the error message or ``None`` if good nodes are found.
@@ -1154,14 +1242,21 @@ class RestApiHandler(BaseHTTPRequestHandler):
             members = [m for m in cluster.members if m.name == candidate]
             if not members:
                 return 'candidate does not exists'
-        elif config.is_synchronous_mode and not config.is_quorum_commit_mode:
-            members = [m for m in cluster.members if cluster.sync.matches(m.name)]
-            if not members:
-                return action + ' is not possible: can not find sync_standby'
         else:
-            members = [m for m in cluster.members if not cluster.leader or m.name != cluster.leader.name and m.api_url]
-            if not members:
-                return action + ' is not possible: cluster does not have members except leader'
+            members = cluster.members
+            if site:
+                members = [m for m in cluster.members if m.site == site]
+                if not members:
+                    return action + ' is not possible: can not find members in site ' + site
+            if config.is_synchronous_mode and not config.is_quorum_commit_mode:
+                members = [m for m in members if cluster.sync.matches(m.name)]
+                if not members:
+                    return action + ' is not possible: can not find sync_standby'
+            else:
+                members = [m for m in members if not cluster.leader or m.name != cluster.leader.name and m.api_url]
+                if not members:
+                    return action + ' is not possible: cluster does not have members except leader'
+
         for st in self.server.patroni.ha.fetch_nodes_statuses(members):
             if st.failover_limitation() is None:
                 return None
@@ -1178,7 +1273,8 @@ class RestApiHandler(BaseHTTPRequestHandler):
             * ``leader``: name of the current leader in the cluster;
             * ``candidate``: name of the Patroni node to be promoted;
             * ``scheduled_at``: a string representing the timestamp when to execute the switchover/failover, e.g.
-                ``2023-04-14T20:27:00+00:00``.
+                ``2023-04-14T20:27:00+00:00``;
+            * ``site``: name of the cluster site to choose a candidate from.
 
         Response HTTP status codes:
 
@@ -1202,11 +1298,12 @@ class RestApiHandler(BaseHTTPRequestHandler):
         leader = request.get('leader')
         candidate = request.get('candidate') or request.get('member')
         scheduled_at = request.get('scheduled_at')
+        site = request.get('site') if not candidate else None
         cluster = self.server.patroni.dcs.get_cluster()
         config = global_config.from_cluster(cluster)
 
-        logger.info("received %s request with leader=%s candidate=%s scheduled_at=%s",
-                    action, leader, candidate, scheduled_at)
+        logger.info("received %s request with leader=%s candidate=%s site=%s scheduled_at=%s",
+                    action, leader, candidate, site, scheduled_at)
 
         if action == 'failover' and not candidate:
             data = 'Failover could be performed only to a specific candidate'
@@ -1232,12 +1329,12 @@ class RestApiHandler(BaseHTTPRequestHandler):
             data = 'Switchover target and source are the same'
 
         if not data and not scheduled_at:
-            data = self.is_failover_possible(cluster, leader, candidate, action)
+            data = self.is_failover_possible(cluster, leader, candidate, site, action)
             if data:
                 status_code = 412
 
         if not data:
-            if self.server.patroni.dcs.manual_failover(leader, candidate, scheduled_at=scheduled_at):
+            if self.server.patroni.dcs.manual_failover(leader, candidate, scheduled_at=scheduled_at, site=site):
                 self.server.patroni.ha.wakeup()
                 if scheduled_at:
                     data = action.title() + ' scheduled'

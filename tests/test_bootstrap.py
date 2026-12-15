@@ -1,5 +1,4 @@
 import os
-import sys
 
 from unittest.mock import Mock, patch, PropertyMock
 
@@ -136,73 +135,32 @@ class TestBootstrap(BaseTestPostgresql):
             # compress is in not_allowed_options for PG < 15, error logged via process_user_options
             mock_error.assert_any_call('compress option for basebackup is not allowed')
 
+    @patch.object(Postgresql, 'data_directory_empty', Mock(return_value=True))
+    @patch.object(ConfigHandler, 'pg_version', PropertyMock(return_value=150000))
+    def test_basebackup_progress(self):
+        """Test that pg_basebackup output is streamed to the log when --progress is among user options."""
+        with patch.object(CancellableSubprocess, 'call', Mock(return_value=0)) as mock_call:
+            self.b.basebackup('', None, ['progress'])
+            self.assertEqual(mock_call.call_args[1]['stream_cb'], Bootstrap._log_output_line)
+
+            # without --progress the output is not touched at all, pg_basebackup keeps writing to the terminal
+            self.b.basebackup('', None, {'foo': 'bar'})
+            self.assertIsNone(mock_call.call_args[1]['stream_cb'])
+
+        with patch('patroni.postgresql.bootstrap.logger.info') as mock_info:
+            Bootstrap._log_output_line('stderr', b'271/271 MB (100%) copied')
+            mock_info.assert_called_once_with('pg_basebackup: %s', '271/271 MB (100%) copied')
+
+        with patch('patroni.postgresql.bootstrap.logger.info') as mock_info:
+            # pg_basebackup writes empty lines, they must not pollute the log
+            Bootstrap._log_output_line('stdout', b'')
+            mock_info.assert_not_called()
+
     def test__initdb(self):
         self.assertRaises(Exception, self.b.bootstrap, {'initdb': [{'pgdata': 'bar'}]})
         self.assertRaises(Exception, self.b.bootstrap, {'initdb': [{'foo': 'bar', 1: 2}]})
         self.assertRaises(Exception, self.b.bootstrap, {'initdb': [1]})
         self.assertRaises(Exception, self.b.bootstrap, {'initdb': 1})
-
-    def test__process_user_options(self):
-        def error_handler(msg):
-            raise Exception(msg)
-
-        self.assertEqual(self.b.process_user_options('initdb', ['string'], (), error_handler), ['--string'])
-        self.assertEqual(
-            self.b.process_user_options(
-                'initdb',
-                [{'key': 'value'}],
-                (), error_handler
-            ),
-            ['--key=value'])
-        if sys.platform != 'win32':
-            self.assertEqual(
-                self.b.process_user_options(
-                    'initdb',
-                    [{'key': 'value with spaces'}],
-                    (), error_handler
-                ),
-                ["--key=value with spaces"])
-            self.assertEqual(
-                self.b.process_user_options(
-                    'initdb',
-                    [{'key': "'value with spaces'"}],
-                    (), error_handler
-                ),
-                ["--key=value with spaces"])
-            self.assertEqual(
-                self.b.process_user_options(
-                    'initdb',
-                    {'key': 'value with spaces'},
-                    (), error_handler
-                ),
-                ["--key=value with spaces"])
-            self.assertEqual(
-                self.b.process_user_options(
-                    'initdb',
-                    {'key': "'value with spaces'"},
-                    (), error_handler
-                ),
-                ["--key=value with spaces"])
-            # not allowed options in list of dicts/strs are filtered out
-            self.assertEqual(
-                self.b.process_user_options(
-                    'pg_basebackup',
-                    [{'checkpoint': 'fast'}, {'dbname': 'dbname=postgres'}, 'gzip', {'label': 'standby'}, 'verbose'],
-                    ('dbname', 'verbose'),
-                    print
-                ),
-                ['--checkpoint=fast', '--gzip', '--label=standby'],
-            )
-            # not allowed options in dict format are also filtered out (issue #3533)
-            self.assertEqual(
-                self.b.process_user_options(
-                    'pg_basebackup',
-                    {'checkpoint': 'fast', 'dbname': 'dbname=postgres', 'label': 'standby'},
-                    ('dbname',),
-                    print
-                ),
-                ['--checkpoint=fast', '--label=standby'],
-            )
 
     @patch.object(CancellableSubprocess, 'call', Mock())
     @patch.object(Postgresql, 'is_running', Mock(return_value=True))

@@ -253,7 +253,7 @@ class Ha(object):
         self._leader_expiry_lock = RLock()
         self._failsafe = Failsafe(patroni.dcs)
         self._was_paused = False
-        self._promote_timestamp = 0
+        self._synchronous_strict_mode_activated = False
         self._leader_timeline = None
         self._recovering: Optional[_RecoveryAction] = None
         self._async_response = CriticalTask()
@@ -277,11 +277,19 @@ class Ha(object):
         # and trigger pg_rewind state machine.
         self._last_timeline = None
 
+        # receive/flush/replay LSN from last cycle, is used to detect false positives of dead primary
+        self._prev_wal_lsn: Optional[int] = None
+        # timestamp when primary_race_backoff was triggered
+        self._primary_race_backoff_timestamp = 0
+
         # Count of concurrent sync disabling requests. Value above zero means that we don't want to be synchronous
         # standby. Changes protected by _member_state_lock.
         self._disable_sync = 0
         # Remember the last known member role and state written to the DCS in order to notify MPP coordinator
         self._last_state = None
+        # Remember the last data published to DCS in order to detect xlog-only updates
+        self._last_member_data: Optional[Dict[str, Any]] = None
+        self._last_member_data_timestamp = 0.0
 
         # We need following property to avoid shutdown of postgres when join of Patroni to the postgres
         # already running as replica was aborted due to cluster not being initialized in DCS.
@@ -322,8 +330,6 @@ class Ha(object):
         """
         with self._leader_expiry_lock:
             self._leader_expiry = time.time() + self.dcs.ttl if value else 0
-            if not value:
-                self._promote_timestamp = 0
 
     def sync_mode_is_active(self) -> bool:
         """Check whether synchronous replication is requested and already active.
@@ -374,6 +380,10 @@ class Ha(object):
         if self.cluster.is_unlocked() and self.is_failsafe_mode():
             # If failsafe mode is enabled we want to inject the "real" leader to the cluster
             self.cluster = cluster = self._failsafe.update_cluster(cluster)
+
+        if not self.cluster.is_unlocked():
+            # Reset primary_race_backoff if there is a leader
+            self._primary_race_backoff_timestamp = 0
 
         if not self.has_lock(False):
             self.set_is_leader(False)
@@ -531,6 +541,10 @@ class Ha(object):
                 'version': self.patroni.version
             }
 
+            site = self.patroni.site
+            if site:
+                data['site'] = site
+
             proxy_url = self.state_handler.proxy_url
             if proxy_url:
                 data['proxy_url'] = proxy_url
@@ -589,13 +603,63 @@ class Ha(object):
             if self.is_paused():
                 data['pause'] = True
 
+            if self._should_skip_xlog_update(data):
+                return self.dcs.touch_member(self._last_member_data) if self._last_member_data else True
+
+            payload_changed = not self._payloads_equal(data)
+            if not payload_changed and self._last_member_data:
+                return self.dcs.touch_member(self._last_member_data)
+
+            timestamp = time.time()
+            if timestamp <= self._last_member_data_timestamp:
+                timestamp = self._last_member_data_timestamp + 1e-6
+            data['last_modified'] = datetime.datetime.fromtimestamp(timestamp, tzutc).isoformat()
             ret = self.dcs.touch_member(data)
             if ret:
+                self._last_member_data = data.copy()
+                self._last_member_data_timestamp = timestamp
                 new_state = (data['state'], data['role'])
                 if self._last_state != new_state and new_state == (PostgresqlState.RUNNING, PostgresqlRole.PRIMARY):
                     self.notify_mpp_coordinator('after_promote')
                 self._last_state = new_state
             return ret
+
+    def _xlog_cache_ttl(self) -> int:
+        """Return configured xlog cache ttl as positive int."""
+        ttl = parse_int(self.patroni.config.get('xlog_cache_ttl'))
+        return ttl if isinstance(ttl, int) and ttl > 0 else 0
+
+    def _should_skip_xlog_update(self, data: Dict[str, Any]) -> bool:
+        """Decide whether current touch_member call can be skipped because only xlog changed."""
+        ttl = self._xlog_cache_ttl()
+        if ttl == 0 or not self._last_member_data:
+            return False
+
+        if self._last_member_data_timestamp + ttl <= time.time():
+            return False
+
+        wal_keys = {'xlog_location', 'receive_lsn', 'replay_lsn'}
+        if not any(self._last_member_data.get(key) != data.get(key) for key in wal_keys):
+            return False
+
+        keys = set(self._last_member_data.keys()) | set(data.keys())
+        keys.difference_update(wal_keys | {'last_modified'})
+        for key in keys:
+            if self._last_member_data.get(key) != data.get(key):
+                return False
+        logger.debug('Skipping member status update for %s due to xlog_cache_ttl', self.state_handler.name)
+        return True
+
+    def _payloads_equal(self, data: Dict[str, Any]) -> bool:
+        """Return True when current payload matches cached payload (ignoring last_modified)."""
+        if not self._last_member_data:
+            return False
+        keys = set(self._last_member_data.keys()) | set(data.keys())
+        keys.discard('last_modified')
+        for key in keys:
+            if self._last_member_data.get(key) != data.get(key):
+                return False
+        return True
 
     def clone(self, clone_member: Union[Leader, Member, None] = None, msg: str = '(without leader)',
               clone_from_leader: bool = False) -> Optional[bool]:
@@ -637,7 +701,7 @@ class Ha(object):
             else:
                 return 'failed to acquire initialize lock'
 
-        clone_member = self.cluster.get_clone_member(self.state_handler.name)
+        clone_member = self.cluster.get_clone_member(self.state_handler.name, self.patroni.site)
         # cluster already has a leader, we can bootstrap from it or from one of replicas (if they allow)
         if not self.cluster.is_unlocked() and clone_member:
             member_role = 'leader' if clone_member == self.cluster.leader else 'replica'
@@ -935,12 +999,62 @@ class Ha(object):
         """
         # If synchronous_mode was turned off, we need to update synchronous_standby_names in Postgres
         if not self.cluster.sync.is_empty and self.dcs.delete_sync_state(version=self.cluster.sync.version):
-            logger.info("Disabled synchronous replication")
             self.state_handler.sync_handler.set_synchronous_standby_names(CaseInsensitiveSet())
+            logger.info("Disabled synchronous replication")
 
         # As synchronous_mode is off, check if the user configured Postgres synchronous replication instead
         ssn = self.state_handler.config.synchronous_standby_names
         self.state_handler.config.set_synchronous_standby_names(ssn)
+
+    def _handle_synchronous_strict_mode(self, dcs_state: SyncState, replication_state: Any) -> bool:
+        """Handle strict synchronous mode.
+
+        In case if synchronous_mode_strict is set and we don't have active replication connections we need to set
+        synchronous_standby_names GUC to something which will guaranty minimal replication factor > 1.
+        There are two options:
+        1. Use values stored in a /sync key
+        2. Use magical value '__patroni_strict_sync_replica_placeholder__', as a fallback.
+
+        In case if strict synchronous mode is disabled and there are not good candidates, we just
+        remove synchronous_standby_names GUC from postgresql.conf.
+
+        :param dcs_state: :class:`~patroni.dcs.SyncState` object that represents current state of /sync key.
+        :param replication_state: current state of synchronous replication returned by
+                                  :meth:`SyncHandler.current_state` method.
+
+        :returns: ``True`` in case if strict synchronous mode is active, otherwise ``False``.
+        """
+        if len(replication_state.active) < global_config.min_synchronous_nodes:
+            # We don't have enough replication connections to satisfy min_synchronous_nodes.
+            sync_type = 'quorum' if self.quorum_commit_mode_is_active() else 'priority'
+            quorum = dcs_state.quorum if self.quorum_commit_mode_is_active() else 0
+            voters = CaseInsensitiveSet(dcs_state.voters)
+            numsync = max(global_config.min_synchronous_nodes, len(voters) - quorum)
+
+            msg = ''
+            if voters != replication_state.sync or \
+                    numsync != replication_state.numsync or \
+                    sync_type != replication_state.sync_type:
+                self.state_handler.sync_handler.set_synchronous_standby_names(voters, numsync)
+            elif voters:
+                msg = 'Continue using old value of synchronous_standby_names="{0}". '.format(
+                    self.state_handler.synchronous_standby_names())
+
+            # We use self._synchronous_strict_mode_activated to show warning only once.
+            if not self._synchronous_strict_mode_activated:
+                logger.warning('No active replication connections from Patroni members and '
+                               'synchronous_mode_strict is requested. %sCommits will be delayed.', msg)
+
+            self._synchronous_strict_mode_activated = True
+        else:
+            if global_config.min_synchronous_nodes == 0 and not replication_state.active and \
+                    not dcs_state.voters and (replication_state.sync or replication_state.numsync):
+                # For non-strict mode remove synchronous_standby_names name from postgresql.conf if there is
+                # something, but there are no active nodes which could be added to synchronous_standby_names later.
+                self.state_handler.sync_handler.set_synchronous_standby_names([])
+            self._synchronous_strict_mode_activated = False
+
+        return self._synchronous_strict_mode_activated
 
     def _process_quorum_replication(self) -> None:
         """Process synchronous replication state when quorum commit is requested.
@@ -954,9 +1068,6 @@ class Ha(object):
         """
         start_time = time.time()
 
-        min_sync = global_config.min_synchronous_nodes
-        sync_wanted = global_config.synchronous_node_count
-
         sync = self._maybe_enable_synchronous_mode()
         if not sync or not sync.leader:
             return
@@ -969,6 +1080,11 @@ class Ha(object):
         while True:
             transition = 'break'  # we need define transition value if `QuorumStateResolver` produced no changes
             sync_state = self.state_handler.sync_handler.current_state(self.cluster)
+
+            if leader == self.state_handler.name and \
+                    self._handle_synchronous_strict_mode(sync, sync_state):
+                return
+
             for transition, leader, num, nodes in QuorumStateResolver(leader=leader,
                                                                       quorum=sync.quorum,
                                                                       voters=sync.voters,
@@ -976,27 +1092,23 @@ class Ha(object):
                                                                       sync=sync_state.sync,
                                                                       numsync_confirmed=len(sync_state.sync_confirmed),
                                                                       active=sync_state.active,
-                                                                      sync_wanted=sync_wanted,
+                                                                      sync_wanted=global_config.synchronous_node_count,
                                                                       leader_wanted=self.state_handler.name):
                 if _check_timeout():
                     return
 
                 if transition == 'quorum':
-                    logger.info("Setting leader to %s, quorum to %d of %d (%s)",
-                                leader, num, len(nodes), ", ".join(sorted(nodes)))
+                    logger.info("Setting leader to %s, quorum to %d of (%s)", leader, num, ", ".join(sorted(nodes)))
                     sync = self.dcs.write_sync_state(leader, nodes, num, version=sync.version)
                     if not sync:
                         return logger.info('Synchronous replication key updated by someone else.')
                 elif transition == 'sync':
-                    logger.info("Setting synchronous replication to %d of %d (%s)",
-                                num, len(nodes), ", ".join(sorted(nodes)))
-                    # Bump up number of num nodes to meet minimum replication factor. Commits will have to wait until
-                    # we have enough nodes to meet replication target.
-                    if num < min_sync:
-                        logger.warning("Replication factor %d requested, but %d synchronous standbys available."
-                                       " Commits will be delayed.", min_sync + 1, num)
-                        num = min_sync
                     self.state_handler.sync_handler.set_synchronous_standby_names(nodes, num)
+
+            if transition == 'break' and sync_state.sync_type != 'quorum':
+                # FIRST -> ANY
+                self.state_handler.sync_handler.set_synchronous_standby_names(sync_state.sync, sync_state.numsync)
+
             if transition != 'restart' or _check_timeout(1):
                 return
             # synchronous_standby_names was transitioned from empty to non-empty and it may take
@@ -1039,28 +1151,27 @@ class Ha(object):
                 return logger.warning("Updating sync state failed")
             voters = CaseInsensitiveSet(sync.voters)
 
+        if self._handle_synchronous_strict_mode(sync, current_state):
+            return
+
         if picked == voters == current_state.sync and current_state.numsync == len(picked):
+            if current_state.sync_type != 'priority':
+                # ANY -> FIRST
+                self.state_handler.sync_handler.set_synchronous_standby_names(picked)
             return
 
         # update synchronous standby list in dcs temporarily to point to common nodes in current and picked
         sync_common = voters & allow_promote
         if sync_common != voters:
-            logger.info("Updating synchronous privilege temporarily from %s to %s",
-                        list(voters), list(sync_common))
+            logger.info("Updating /sync key temporarily from %s to %s", list(voters), list(sync_common))
             sync = self.dcs.write_sync_state(self.state_handler.name, sync_common, 0, version=sync.version)
             if not sync:
                 return logger.info('Synchronous replication key updated by someone else.')
 
-        # When strict mode and no suitable replication connections put "*" to synchronous_standby_names
-        if global_config.is_synchronous_mode_strict and not picked:
-            picked = CaseInsensitiveSet('*')
-            logger.warning("No standbys available!")
-
         # Update postgresql.conf and wait 2 secs for changes to become active
-        logger.info("Assigning synchronous standby status to %s", list(picked))
         self.state_handler.sync_handler.set_synchronous_standby_names(picked)
 
-        if picked and picked != CaseInsensitiveSet('*') and allow_promote != picked:
+        if picked and allow_promote != picked:
             # Wait for PostgreSQL to enable synchronous mode and see if we can immediately set sync_standby
             time.sleep(2)
             allow_promote = self.state_handler.sync_handler.current_state(self.cluster).sync_confirmed
@@ -1074,55 +1185,74 @@ class Ha(object):
     def process_sync_replication(self) -> None:
         """Process synchronous replication behavior on the primary."""
         if self.is_quorum_commit_mode():
-            # The synchronous_standby_names was adjusted right before promote.
-            # After that, when postgres has become a primary, we need to reflect this change
-            # in the /sync key. Further changes of synchronous_standby_names and /sync key should
-            # be postponed for `loop_wait` seconds, to give a chance to some replicas to start streaming.
-            # In opposite case the /sync key will end up without synchronous nodes.
-            if self.state_handler.is_primary():
-                if self._promote_timestamp == 0 or time.time() - self._promote_timestamp > self.dcs.loop_wait:
-                    self._process_quorum_replication()
-                if self._promote_timestamp == 0:
-                    self._promote_timestamp = time.time()
+            self._process_quorum_replication()
         elif self.is_synchronous_mode():
             self._process_multisync_replication()
         else:
             self.disable_synchronous_replication()
 
-    def process_sync_replication_prepromote(self) -> bool:
-        """Handle sync replication state before promote.
+    def _process_multisync_prepromote(self) -> bool:
+        """Handle synchronous replication state before promote with one or more sync standbys.
 
-        If quorum replication is requested, and we can keep syncing to enough nodes satisfying the quorum invariant
-        we can promote immediately and let normal quorum resolver process handle any membership changes later.
-        Otherwise, we will just reset DCS state to ourselves and add replicas as they connect.
+        In non strict synchronous mode we just set ourselves as the authoritative source of truth and
+        make changes to /sync key and synchronous_standby_names when standbys connect.
+
+        In strict synchronous mode we want to keep syncing to enough nodes satisfying invariant of /sync key.
 
         :returns: ``True`` if on success or ``False`` if failed to update /sync key in DCS.
         """
-        if not self.is_synchronous_mode():
-            self.disable_synchronous_replication()
-            return True
-
-        if self.quorum_commit_mode_is_active():
+        if global_config.min_synchronous_nodes > 0:
             sync = CaseInsensitiveSet(self.cluster.sync.members)
-            numsync = len(sync) - self.cluster.sync.quorum - 1
-            if self.state_handler.name not in sync:  # Node outside voters achieved quorum and got leader
-                numsync += 1
-            else:
+            if self.state_handler.name in sync:
                 sync.discard(self.state_handler.name)
+
+            # Manual failover to non-sync node with Postgres 9.5.
+            # We need to chose sync node. Prefer the old known leader.
+            if self.cluster.sync.leader and not self.state_handler.supports_multiple_sync and len(sync) > 1:
+                sync = CaseInsensitiveSet([self.cluster.sync.leader
+                                           if self.cluster.sync.leader in sync else list(sync)[0]])
         else:
             sync = CaseInsensitiveSet()
-            numsync = global_config.min_synchronous_nodes
 
-        if not self.is_quorum_commit_mode() or not self.state_handler.supports_multiple_sync and numsync > 1:
-            sync = CaseInsensitiveSet()
-            numsync = global_config.min_synchronous_nodes
+        numsync = global_config.min_synchronous_nodes if global_config.min_synchronous_nodes > 0 and not sync else None
 
-            # Just set ourselves as the authoritative source of truth for now. We don't want to wait for standbys
-            # to connect. We will try finding a synchronous standby in the next cycle.
-            if not self.dcs.write_sync_state(self.state_handler.name, None, 0, version=self.cluster.sync.version):
-                return False
+        if not self.dcs.write_sync_state(self.state_handler.name, sync, 0, version=self.cluster.sync.version):
+            return False
 
         self.state_handler.sync_handler.set_synchronous_standby_names(sync, numsync)
+        return True
+
+    def _process_quorum_prepromote(self) -> None:
+        """Handle synchronous replication state before promote when quorum commit is requested.
+
+        Just set synchronous_standby_names to satisfy invariant of the /sync key and let quorum replication
+        state machine handle membership changes later.
+
+        .. note::
+            We don't do anything special here for non strict synchronous mode.
+        """
+        quorum = self.cluster.sync.quorum if self.quorum_commit_mode_is_active() else 0
+        sync = CaseInsensitiveSet(self.cluster.sync.members)
+        numsync = len(sync) - quorum - 1  # -1 because sync includes former leader
+        if self.state_handler.name in sync:
+            sync.discard(self.state_handler.name)
+        else:  # Node outside voters is being promoted because of manual failover or it achieved quorum
+            numsync += 1
+        numsync = max(numsync, global_config.min_synchronous_nodes)
+
+        self.state_handler.sync_handler.set_synchronous_standby_names(sync, numsync)
+
+    def process_sync_replication_prepromote(self) -> bool:
+        """Handle sync replication state before promote.
+
+        :returns: ``True`` if on success or ``False`` if failed to update /sync key in DCS.
+        """
+        if self.is_quorum_commit_mode():
+            self._process_quorum_prepromote()
+        elif self.is_synchronous_mode():
+            return self._process_multisync_prepromote()
+        elif not self.is_synchronous_mode():
+            self.disable_synchronous_replication()
         return True
 
     def is_sync_standby(self, cluster: Cluster) -> bool:
@@ -1451,6 +1581,8 @@ class Ha(object):
         else:
             leader_name = leader and leader.name
 
+        current_site = self.cluster.status.current_site
+        eligible_members: List[_MemberStatus] = []
         for st in self.fetch_nodes_statuses(members):
             if st.failover_limitation() is None:
                 if st.in_recovery is False:
@@ -1482,24 +1614,57 @@ class Ha(object):
                     logger.info('Ignoring the former leader being ahead of us')
                 elif st.wal_position > 0:  # we want to count votes only from nodes with postgres up and running!
                     quorum_vote = st.member.name in voting_set
-                    low_priority = my_wal_position == st.wal_position and not diverged \
-                        and self.patroni.failover_priority < st.failover_priority
-
-                    if low_priority and leader_name and leader_name == st.member.name:
-                        logger.info('Ignoring former leader %s having priority %s higher than this nodes %s priority',
-                                    leader_name, st.failover_priority, self.patroni.failover_priority)
-                        low_priority = False
-
-                    if low_priority and (not quorum_active or quorum_vote):
-                        # There's a higher priority non-lagging replica
-                        logger.info(
-                            '%s has equally tolerable WAL position and priority %s, while this node has priority %s',
-                            st.member.name, st.failover_priority, self.patroni.failover_priority)
-                        return False
-
                     if quorum_vote:
                         logger.info('Got quorum vote from %s', st.member.name)
                         quorum_votes += 1
+                    if my_wal_position == st.wal_position and not diverged:
+                        eligible_members.append(st)
+
+        action = self._get_failover_action_name()
+        if self.cluster.failover and self.cluster.failover.site:
+            target_site_eligible = [st for st in eligible_members if st.data.get('site') == self.cluster.failover.site]
+            if target_site_eligible and self.patroni.site != self.cluster.failover.site:
+                logger.info('%s to the requested site %s is possible, while my site is %s',
+                            action.capitalize(), self.cluster.failover.site, self.patroni.site)
+                return False
+            elif self.patroni.site == self.cluster.failover.site:
+                eligible_members = target_site_eligible
+            elif current_site and current_site != self.cluster.failover.site:
+                # failover to a remote site requested, while no eligible members in the requested site
+                remote_sites_eligible = [st for st in eligible_members if st.data.get('site') != current_site]
+                if remote_sites_eligible and self.patroni.site == current_site:
+                    logger.info('%s to the requested site %s is not possible, I am in the last leader\'s site '
+                                '%s, prefer failover to a remote site',
+                                action, self.cluster.failover.site, self.patroni.site)
+                    return False
+                elif self.patroni.site != current_site:
+                    eligible_members = remote_sites_eligible
+        elif current_site:
+            current_site_eligible = [st for st in eligible_members if st.data.get('site') == current_site]
+            if current_site_eligible and self.patroni.site != current_site:
+                logger.info('Local %s in the current site %s is possible, while my site is %s',
+                            action, current_site, self.patroni.site)
+                return False
+            elif self.patroni.site == current_site:
+                eligible_members = current_site_eligible
+            else:
+                logger.info('No members in the curent site. Performing cross-site %s', action)
+
+        for st in eligible_members:
+            low_priority = my_wal_position == st.wal_position \
+                and self.patroni.failover_priority < st.failover_priority
+
+            if low_priority and leader_name and leader_name == st.member.name:
+                logger.info('Ignoring former leader %s having priority %s higher than this nodes %s priority',
+                            leader_name, st.failover_priority, self.patroni.failover_priority)
+                low_priority = False
+
+            if low_priority and (not quorum_active or st.member.name in voting_set):
+                # There's a higher priority non-lagging replica
+                logger.info(
+                    '%s has equally tolerable WAL position and priority %s, while this node has priority %s',
+                    st.member.name, st.failover_priority, self.patroni.failover_priority)
+                return False
 
         # When not in quorum commit we just want to return `True`.
         # In quorum commit the former leader is special and counted healthy even when there are no other nodes.
@@ -1507,15 +1672,17 @@ class Ha(object):
         return not quorum_active or quorum_votes >= quorum\
             or nodes_ahead == 0 and self.cluster.sync.leader == self.state_handler.name
 
-    def is_failover_possible(self, *, cluster_lsn: int = 0, exclude_failover_candidate: bool = False) -> bool:
+    def is_failover_possible(self, *, cluster_lsn: int = 0,
+                             exclude_failover_candidate: bool = False, filter_failover_site: bool = False) -> bool:
         """Checks whether any of the cluster members is allowed to promote and is healthy enough for that.
 
         :param cluster_lsn: to calculate replication lag and exclude member if it is lagging.
         :param exclude_failover_candidate: if ``True``, exclude :attr:`failover.candidate` from the members
                                            list against which the failover possibility checks are run.
+        :param filter_failover_site: if ``True``, only consider members that are located in the :attr:`failover.site`.
         :returns: `True` if there are members eligible to become the new leader.
         """
-        candidates = self.get_failover_candidates(exclude_failover_candidate)
+        candidates = self.get_failover_candidates(exclude_failover_candidate, filter_failover_site)
 
         action = self._get_failover_action_name()
         if self.is_synchronous_mode() and self.cluster.failover and self.cluster.failover.candidate and not candidates:
@@ -1570,13 +1737,13 @@ class Ha(object):
                 if not self.cluster.get_member(failover.candidate, fallback_to_leader=False)\
                         and self.state_handler.is_primary():
                     logger.warning("%s: removing failover key because failover candidate is not running", action)
-                    self.dcs.manual_failover('', '', version=failover.version)
+                    self.dcs.manual_failover('', '', '', version=failover.version)
                     return None
                 return False
 
             # in synchronous mode (except quorum commit!) when our name is not in the
             # /sync key we shouldn't take any action even if the candidate is unhealthy
-            if self.is_synchronous_mode() and not self.is_quorum_commit_mode()\
+            if self.sync_mode_is_active() and not self.is_quorum_commit_mode()\
                     and not self.cluster.sync.matches(self.state_handler.name, True):
                 return False
 
@@ -1595,6 +1762,12 @@ class Ha(object):
             # i.e. we assume that failover.candidate is None
         elif self.is_paused():
             return False
+        elif failover.site:
+            # in synchronous mode (except quorum commit!) when our name is not in the
+            # /sync key we shouldn't take any action even if the candidate is unhealthy
+            if self.sync_mode_is_active() and not self.is_quorum_commit_mode()\
+                    and not self.cluster.sync.matches(self.state_handler.name, True):
+                return False
 
         # try to pick some other members for switchover and check that they are healthy
         if failover.leader:
@@ -1907,14 +2080,14 @@ class Ha(object):
         # it is not the time for the scheduled switchover yet, do nothing
         if (failover.scheduled_at and not
             self.should_run_scheduled_action(bare_action, failover.scheduled_at, lambda:
-                                             self.dcs.manual_failover('', '', version=failover.version))):
+                                             self.dcs.manual_failover('', '', '', version=failover.version))):
             return
 
         if not failover.leader or failover.leader == self.state_handler.name:
             if not failover.candidate or failover.candidate != self.state_handler.name:
                 if not failover.candidate and self.is_paused():
                     logger.warning('%s is possible only to a specific candidate in a paused state', action.title())
-                elif self.is_failover_possible():
+                elif self.is_failover_possible(filter_failover_site=True):
                     ret = self._async_executor.try_run_async(f'{action}: demote', self.demote, ('graceful',))
                     return ret or f'{action}: demoting myself'
                 else:
@@ -1926,21 +2099,41 @@ class Ha(object):
             logger.warning('%s: leader name does not match: %s != %s', action, failover.leader, self.state_handler.name)
 
         logger.info('Cleaning up failover key')
-        self.dcs.manual_failover('', '', version=failover.version)
+        self.dcs.manual_failover('', '', '', version=failover.version)
 
     def process_unhealthy_cluster(self) -> str:
         """Cluster has no leader key"""
+        # First, we want to handle primary_race_backoff. Do it only on replicas of a non-standby cluster, not in
+        # maintenance mode and when there is no manual failover/switchover to a candidate in progress. The primary
+        # takes the leader key back right away: replicas postpone the race for it, and its watchdog is fed only
+        # while it holds the leader key.
+        if not self.is_paused() and not self.is_standby_cluster() and \
+                not (self.cluster.failover and self.cluster.failover.candidate) and \
+                global_config.primary_race_backoff > 0 and self._prev_wal_lsn is not None and \
+                not self.state_handler.is_primary():
+            if self._primary_race_backoff_timestamp == 0:
+                self._primary_race_backoff_timestamp = time.time()
+            time_left = self._primary_race_backoff_timestamp + global_config.primary_race_backoff - time.time()
+            # We want to protect from leader key expiring shortly after the last heartbeat loop, and therefore
+            # also postpone leader race whe time_left is greater than primary_race_backoff - loop_wait.
+            if time_left > 0 and self.state_handler.replication_state() == 'streaming' and \
+                    self.state_handler.last_operation() > self._prev_wal_lsn or \
+                    time_left > global_config.primary_race_backoff - self.dcs.loop_wait:
+                return 'My ({0}) wal position moved since last heart beat loop, {1:.0f} seconds until leader race'\
+                    .format(self.state_handler.name, time_left)
 
+        # Now do the leader race
         if self.is_healthiest_node():
             if self.acquire_lock():
                 failover = self.cluster.failover
                 if failover:
                     if self.is_paused() and failover.leader and failover.candidate:
                         logger.info('Updating failover key after acquiring leader lock...')
-                        self.dcs.manual_failover('', failover.candidate, failover.scheduled_at, failover.version)
+                        self.dcs.manual_failover('', failover.candidate, failover.site, failover.scheduled_at,
+                                                 failover.version)
                     else:
                         logger.info('Cleaning up failover key after acquiring leader lock...')
-                        self.dcs.manual_failover('', '')
+                        self.dcs.manual_failover('', '', '')
                 self.load_cluster_from_dcs()
 
                 if self.is_standby_cluster():
@@ -2161,7 +2354,7 @@ class Ha(object):
         if from_leader:
             clone_member = cluster.leader
         else:
-            clone_member = cluster.get_clone_member(self.state_handler.name)
+            clone_member = cluster.get_clone_member(self.state_handler.name, self.patroni.site)
 
         if clone_member:
             member_role = 'leader' if clone_member == cluster.leader else 'replica'
@@ -2279,8 +2472,7 @@ class Ha(object):
         self.dcs.take_leader()
         self.set_is_leader(True)
         if self.is_synchronous_mode():
-            self.state_handler.sync_handler.set_synchronous_standby_names(
-                CaseInsensitiveSet('*') if global_config.is_synchronous_mode_strict else CaseInsensitiveSet())
+            self.state_handler.sync_handler.set_synchronous_standby_names([], global_config.min_synchronous_nodes)
         self.state_handler.call_nowait(CallbackAction.ON_START)
         self.load_cluster_from_dcs()
 
@@ -2338,6 +2530,7 @@ class Ha(object):
         :returns: a status message describing the action taken, work in progress, or why no action was taken.
         :raises SystemExit: if shutdown was requested at a safe point in the cycle.
         """
+        self._prev_wal_lsn = self._last_wal_lsn
         dcs_failed = False
         busy = self._async_executor.busy
         try:
@@ -2706,7 +2899,13 @@ class Ha(object):
 
     def watch(self, timeout: float) -> bool:
         # watch on leader key changes if the postgres is running and leader is known and current node is not lock owner
-        if self._async_executor.busy or not self.cluster or self.cluster.is_unlocked() or self.has_lock(False):
+        if not self._async_executor.busy and (not self.cluster or self.cluster.is_unlocked()):
+            leader_version = None
+            time_left = self._primary_race_backoff_timestamp + global_config.primary_race_backoff - time.time()
+            # Take into account primary_race_backoff
+            if 0 < time_left < timeout:
+                timeout = time_left
+        elif self._async_executor.busy or self.has_lock(False):
             leader_version = None
         else:
             leader_version = self.cluster.leader.version if self.cluster.leader else None
@@ -2737,7 +2936,8 @@ class Ha(object):
         name = member.name if member else 'remote_member:{}'.format(uuid.uuid1())
         return RemoteMember(name, data)
 
-    def get_failover_candidates(self, exclude_failover_candidate: bool) -> List[Member]:
+    def get_failover_candidates(self,
+                                exclude_failover_candidate: bool, filter_failover_site: bool = False) -> List[Member]:
         """Return a list of candidates for either manual or automatic failover.
 
         Exclude non-sync members when in synchronous mode, the current node (its checks are always performed earlier)
@@ -2747,6 +2947,7 @@ class Ha(object):
         healthy enough and is allowed to poromote.
 
         :param exclude_failover_candidate: if ``True``, exclude :attr:`failover.candidate` from the candidates.
+        :param filter_failover_site: if ``True``, only consider members that are located in the :attr:`failover.site`.
 
         :returns: a list of :class:`Member` objects or an empty list if there is no candidate available.
         """
@@ -2758,11 +2959,14 @@ class Ha(object):
             if self.sync_mode_is_active() and not self.cluster.sync.matches(node.name)\
                     and not (failover and not failover.leader):
                 return False
-            # Don't spend time on "nofailover" nodes checking.
-            # We also don't need nodes which we can't query with the api in the list.
-            # And, if exclude_failover_candidate is True we want to skip  node.name == failover.candidate check.
-            return node.name not in exclude and not node.nofailover and bool(node.api_url) and \
-                (exclude_failover_candidate or not failover
-                 or not failover.candidate or node.name == failover.candidate)
+            if node.name in exclude:
+                return False
+            if node.nofailover or not bool(node.api_url):
+                return False
+            if not exclude_failover_candidate and failover and failover.candidate and node.name != failover.candidate:
+                return False
+            if filter_failover_site and failover and failover.site and node.site != failover.site:
+                return False
+            return True
 
         return list(filter(is_eligible, self.cluster.members))

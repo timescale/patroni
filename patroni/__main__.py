@@ -19,6 +19,7 @@ from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING
 from patroni import global_config, MIN_PSYCOPG2, MIN_PSYCOPG3, parse_version
 from patroni.collections import EMPTY_DICT
 from patroni.daemon import abstract_main, AbstractPatroniDaemon, get_base_arg_parser, notify_systemd
+from patroni.site import ClusterSite
 from patroni.tags import Tags
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -270,7 +271,7 @@ class ShutdownGuard(Thread):
                     os._exit(1)
 
 
-class Patroni(AbstractPatroniDaemon, Tags):
+class Patroni(AbstractPatroniDaemon, ClusterSite, Tags):
     """Implement ``patroni`` command daemon.
 
     :ivar version: Patroni version.
@@ -315,7 +316,8 @@ class Patroni(AbstractPatroniDaemon, Tags):
         logger.info('Patroni global thread_pool_size = %d', thread_pool_size)
         thread_pool.configure_global_pool(thread_pool_size)
 
-        super(Patroni, self).__init__(config, patroni_logger)
+        AbstractPatroniDaemon.__init__(self, config, patroni_logger)
+        ClusterSite.__init__(self, config.get('site'))
 
         self.version = __version__
         self.dcs = get_dcs(self.config)
@@ -342,6 +344,9 @@ class Patroni(AbstractPatroniDaemon, Tags):
         self._tags = self._get_tags()
         self.next_run = time.time()
         self.scheduled_restart: Dict[str, Any] = {}
+
+        self._last_effective_role = None
+        self._last_effective_pg_config = self.config['postgresql']
 
     def ensure_dcs_access(self, sleep_time: int = 5) -> 'Cluster':
         """Continuously attempt to retrieve cluster from DCS with delay.
@@ -431,6 +436,7 @@ class Patroni(AbstractPatroniDaemon, Tags):
         :param local: if there has been changes to the local configuration file.
         """
         from patroni.api import RestApiConfigError
+        from patroni.config import ROLE_CONFIG_SUFFIX_MAP
 
         try:
             super(Patroni, self).reload_config(sighup, local)
@@ -450,7 +456,10 @@ class Patroni(AbstractPatroniDaemon, Tags):
                 # Not every DCS starts the next cycle right away when the TTL changes, so the HA loop would sleep for
                 # the new loop_wait while the watchdog is still armed with the timeout of the previous configuration.
                 self.ha.wakeup()
-            self.postgresql.reload_config(self.config['postgresql'], sighup)
+            self._last_effective_role = ROLE_CONFIG_SUFFIX_MAP.get(self.postgresql.role)
+            self._last_effective_pg_config = \
+                self.config.build_effective_postgresql_configuration(self.postgresql.role)
+            self.postgresql.reload_config(self._last_effective_pg_config, sighup)
             self.dcs.reload_config(self.config)
         except Exception:
             logger.exception('Failed to reload config_file=%s', self.config.config_file)
@@ -512,7 +521,9 @@ class Patroni(AbstractPatroniDaemon, Tags):
         the change and cache the new dynamic configuration values in ``patroni.dynamic.json`` file under Postgres data
         directory.
         """
+        from patroni.config import ROLE_CONFIG_SUFFIX_MAP
         from patroni.postgresql.misc import PostgresqlRole
+        from patroni.utils import deep_compare
 
         logger.info(self.ha.run_cycle())
 
@@ -520,6 +531,12 @@ class Patroni(AbstractPatroniDaemon, Tags):
         if self.dcs.cluster and self.dcs.cluster.config and self.dcs.cluster.config.data \
                 and self.config.set_dynamic_configuration(self.dcs.cluster.config):
             self.reload_config()
+        elif self._last_effective_role != ROLE_CONFIG_SUFFIX_MAP.get(self.postgresql.role):
+            self._last_effective_role = ROLE_CONFIG_SUFFIX_MAP.get(self.postgresql.role)
+            new_effective_pg_config = self.config.build_effective_postgresql_configuration(self.postgresql.role)
+            if not deep_compare(self._last_effective_pg_config, new_effective_pg_config):
+                self._last_effective_pg_config = new_effective_pg_config
+                self.postgresql.reload_config(self._last_effective_pg_config)
 
         if self.postgresql.role != PostgresqlRole.UNINITIALIZED:
             self.config.save_cache()

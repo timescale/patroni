@@ -131,7 +131,7 @@ class TestPostgresql(BaseTestPostgresql):
         postmaster.is_running.side_effect = [True, False]
         postmaster.signal_stop.return_value = None
         self.p.shutdown_fence(0)
-        lookup.assert_called_with(self.p.data_dir)
+        lookup.assert_called_with(self.p.pgcommand('postgres'), self.p.data_dir)
         postmaster.signal_stop.assert_called_once_with('fast', self.p.pgcommand('pg_ctl'))
         postmaster.wait.assert_called_once_with(timeout=None)
         self.assertEqual(launcher.is_running.call_count, 3)
@@ -1539,7 +1539,7 @@ class TestPostgresql2(BaseTestPostgresql):
         self.assertIn('diff(pg_catalog.pg_current_xlog_location(', self.p.cluster_info_query)
         self.assertNotIn('WHERE NOT temporary', self.p.cluster_info_query)
         self.p._major_version = 180000
-        self.assertIn('WHERE NOT temporary AND NOT failover', self.p.cluster_info_query)
+        self.assertIn('WHERE NOT temporary AND (NOT failover OR NOT synced)', self.p.cluster_info_query)
         self.p.set_role(PostgresqlRole.STANDBY_LEADER)
         self.assertIn('_replay_paused(), timeline_id, CASE', self.p.cluster_info_query)
         self.p._major_version = 190000

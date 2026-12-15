@@ -16,13 +16,13 @@ from patroni.exceptions import PostgresConnectionException
 from patroni.ha import _MemberStatus
 from patroni.interrupt import RequestInterrupted
 from patroni.postgresql.config import get_param_diff
-from patroni.postgresql.misc import PostgresqlRole, PostgresqlState
+from patroni.postgresql.misc import format_lsn, PostgresqlRole, PostgresqlState
 from patroni.psycopg import OperationalError
-from patroni.utils import RetryFailedError, tzutc
+from patroni.utils import LiveMemberLSNs, RetryFailedError, tzutc
 
 from . import MockConnect, psycopg_connect
 from .test_etcd import socket_getaddrinfo
-from .test_ha import get_cluster_initialized_without_leader
+from .test_ha import get_cluster_initialized_with_only_leader, get_cluster_initialized_without_leader
 
 future_restart_time = datetime.datetime.now(tzutc) + datetime.timedelta(days=5)
 postmaster_start_time = datetime.datetime.now(tzutc)
@@ -101,6 +101,10 @@ class MockHa(object):
         return True
 
     @staticmethod
+    def is_failsafe_mode():
+        return False
+
+    @staticmethod
     def is_leader():
         return False
 
@@ -155,12 +159,14 @@ class MockLogger(object):
 class MockPatroni(object):
 
     ha = MockHa()
+    site = 'dc1'
     postgresql = ha.state_handler
     dcs = Mock()
     logger = MockLogger()
     tags = {"key1": True, "key2": False, "key3": 1, "key4": 1.4, "key5": "RandomTag"}
     version = '0.00'
     noloadbalance = PropertyMock(return_value=False)
+    failover_priority = 1
     received_sigterm = False
     scheduled_restart = {'schedule': future_restart_time,
                          'postmaster_start_time': postgresql.postmaster_start_time()}
@@ -218,6 +224,8 @@ class TestRestApiHandler(unittest.TestCase):
         MockRestApiServer(RestApiHandler, 'GET /replica?lag=1M')
         MockRestApiServer(RestApiHandler, 'GET /replica?lag=10MB')
         MockRestApiServer(RestApiHandler, 'GET /replica?lag=10485760')
+        MockRestApiServer(RestApiHandler, 'GET /replica?lag=replication_state=streaming')
+        MockRestApiServer(RestApiHandler, 'GET /replica?lag=10485760&replication_state=streaming')
         MockRestApiServer(RestApiHandler, 'GET /read-only')
         with patch.object(RestApiHandler, 'get_postgresql_status', Mock(return_value={})):
             MockRestApiServer(RestApiHandler, 'GET /replica')
@@ -238,6 +246,7 @@ class TestRestApiHandler(unittest.TestCase):
         with patch.object(RestApiHandler, 'get_postgresql_status',
                           Mock(return_value={'role': PostgresqlRole.REPLICA})):
             MockRestApiServer(RestApiHandler, 'GET /asynchronous')
+            MockRestApiServer(RestApiHandler, 'GET /replica?replication_state=streaming')
         with patch.object(MockHa, 'is_leader', Mock(return_value=True)):
             MockRestApiServer(RestApiHandler, 'GET /replica')
             MockRestApiServer(RestApiHandler, 'GET /read-only-sync')
@@ -428,12 +437,105 @@ class TestRestApiHandler(unittest.TestCase):
     def test_do_GET_cluster(self, mock_dcs):
         mock_dcs.get_cluster.return_value = get_cluster_initialized_without_leader()
         mock_dcs.get_cluster.return_value.members[1].data['xlog_location'] = 11
-        self.assertIsNotNone(MockRestApiServer(RestApiHandler, 'GET /cluster'))
+        with patch.object(RestApiHandler, 'get_live_member_lsns') as live_mock, \
+                patch.object(RestApiHandler, '_write_json_response') as responder:
+            self.assertIsNotNone(MockRestApiServer(RestApiHandler, 'GET /cluster'))
+            live_mock.assert_not_called()
+        payload = responder.call_args[0][1]
+        replica = next(m for m in payload['members'] if m['role'] == 'replica')
+        self.assertEqual(replica['lsn_source'], 'dcs')
+
+    def _make_handler(self):
+        handler = RestApiHandler.__new__(RestApiHandler)  # type: ignore
+        handler.server = Mock()
+        handler.server.patroni = MockPatroni()
+        return handler
+
+    def test_get_live_member_lsns_success(self):
+        handler = self._make_handler()
+        cluster = get_cluster_initialized_without_leader(leader=True)
+        remote = next(m for m in cluster.members if m.name != cluster.leader.name)
+        handler.get_postgresql_status = Mock(return_value={'xlog': {'location': 30}})
+        status = _MemberStatus(remote, True, True, 0, {'xlog': {'received_location': 12, 'replayed_location': 11}})
+        with patch.object(handler.server.patroni.ha, 'fetch_nodes_statuses', Mock(return_value=[status])):
+            with patch.object(handler.server.patroni.postgresql, 'name', cluster.leader.name):
+                live_map = handler.get_live_member_lsns(cluster)
+        self.assertIn(cluster.leader.name, live_map)
+        self.assertEqual(live_map[cluster.leader.name].lsn, 30)
+        self.assertEqual(live_map[remote.name].receive_lsn, 12)
+        self.assertEqual(live_map[remote.name].replay_lsn, 11)
+
+    def test_get_live_member_lsns_timeout(self):
+        handler = self._make_handler()
+        cluster = get_cluster_initialized_without_leader(leader=True)
+        remote = next(m for m in cluster.members if m.name != cluster.leader.name)
+        handler.get_postgresql_status = Mock(return_value={'xlog': {'location': 20}})
+        status = _MemberStatus(remote, False, None, 0, {})
+        with patch.object(handler.server.patroni.ha, 'fetch_nodes_statuses', Mock(return_value=[status])):
+            with patch.object(handler.server.patroni.postgresql, 'name', cluster.leader.name):
+                live_map = handler.get_live_member_lsns(cluster)
+        self.assertNotIn(remote.name, live_map)
+
+    def test_get_live_member_lsns_local_failure(self):
+        handler = self._make_handler()
+        cluster = get_cluster_initialized_without_leader(leader=True)
+        handler.get_postgresql_status = Mock(side_effect=Exception("boom"))
+        with patch.object(handler.server.patroni.ha, 'fetch_nodes_statuses', Mock(return_value=[])):
+            with patch.object(handler.server.patroni.postgresql, 'name', cluster.leader.name):
+                live_map = handler.get_live_member_lsns(cluster)
+        self.assertNotIn(cluster.leader.name, live_map)
+
+    def test_get_live_member_lsns_fetch_exception(self):
+        handler = self._make_handler()
+        cluster = get_cluster_initialized_without_leader(leader=True)
+        handler.get_postgresql_status = Mock(return_value={'xlog': {'location': 15}})
+        fetch_mock = Mock(side_effect=Exception("network"))
+        with patch.object(handler.server.patroni.ha, 'fetch_nodes_statuses', fetch_mock):
+            with patch.object(handler.server.patroni.postgresql, 'name', cluster.leader.name):
+                live_map = handler.get_live_member_lsns(cluster)
+        self.assertEqual(live_map[cluster.leader.name].lsn, 15)
+
+    def test_status_to_live_lsn_missing_fields(self):
+        handler = self._make_handler()
+        status = handler._status_to_live_lsn({})
+        self.assertEqual(status, LiveMemberLSNs())
+
+    def test_status_to_live_lsn_replay_fallback(self):
+        handler = self._make_handler()
+        status = handler._status_to_live_lsn({'xlog': {'replayed_location': 123, 'received_location': 120}})
+        self.assertEqual(status.lsn, 123)
+        self.assertEqual(status.replay_lsn, 123)
+        self.assertEqual(status.receive_lsn, 120)
 
     @patch.object(MockPatroni, 'dcs')
     def test_do_GET_history(self, mock_dcs):
         mock_dcs.cluster = get_cluster_initialized_without_leader()
         self.assertIsNotNone(MockRestApiServer(RestApiHandler, 'GET /history'))
+
+    @patch.object(MockPatroni, 'dcs')
+    def test_do_GET_cluster_live_skips_single_member(self, mock_dcs):
+        mock_dcs.get_cluster.return_value = get_cluster_initialized_with_only_leader()
+        with patch.object(RestApiHandler, 'get_live_member_lsns') as live_mock, \
+                patch.object(RestApiHandler, '_write_json_response') as responder:
+            MockRestApiServer(RestApiHandler, 'GET /cluster?live=1')
+        live_mock.assert_not_called()
+        payload = responder.call_args[0][1]
+        self.assertNotIn('lag_source', payload)
+
+    @patch.object(MockPatroni, 'dcs')
+    def test_do_GET_cluster_live_uses_helper(self, mock_dcs):
+        cluster = get_cluster_initialized_without_leader(leader=True)
+        mock_dcs.get_cluster.return_value = cluster
+        live_map = {'other': LiveMemberLSNs(lsn=20, receive_lsn=18, replay_lsn=16)}
+        live_mock = Mock(return_value=live_map)
+        with patch.object(RestApiHandler, 'get_live_member_lsns', live_mock), \
+                patch.object(RestApiHandler, '_write_json_response') as responder:
+            MockRestApiServer(RestApiHandler, 'GET /cluster?live=1')
+        live_mock.assert_called_once()
+        payload = responder.call_args[0][1]
+        replica = next(m for m in payload['members'] if m['name'] == 'other')
+        self.assertEqual(replica['lsn'], format_lsn(20))
+        self.assertEqual(replica['lsn_source'], 'live')
 
     @patch.object(MockPatroni, 'dcs')
     def test_do_GET_config(self, mock_dcs):
@@ -445,6 +547,31 @@ class TestRestApiHandler(unittest.TestCase):
     @patch.object(MockPatroni, 'dcs')
     def test_do_GET_metrics(self, mock_dcs):
         self.assertIsNotNone(MockRestApiServer(RestApiHandler, 'GET /metrics'))
+        # Test with failsafe_mode enabled
+        with patch.object(MockHa, 'is_failsafe_mode', Mock(return_value=True)):
+            self.assertIsNotNone(MockRestApiServer(RestApiHandler, 'GET /metrics'))
+        # Test with node as a member of failsafe topology
+        type(mock_dcs).failsafe = PropertyMock(return_value={'test': 'http://foo:8080/patroni'})
+        self.assertIsNotNone(MockRestApiServer(RestApiHandler, 'GET /metrics'))
+        # Test with node not in failsafe topology
+        type(mock_dcs).failsafe = PropertyMock(return_value={'other_node': 'http://foo:8080/patroni'})
+        self.assertIsNotNone(MockRestApiServer(RestApiHandler, 'GET /metrics'))
+        # Test with failsafe as None
+        type(mock_dcs).failsafe = PropertyMock(return_value=None)
+        self.assertIsNotNone(MockRestApiServer(RestApiHandler, 'GET /metrics'))
+
+    @patch.object(MockPatroni, 'dcs', Mock())
+    @patch('ssl._ssl._test_decode_cert', Mock(return_value={'notAfter': 'Aug 15 21:10:38 2026 GMT'}))
+    def test_do_GET_metrics_certificate_expiry(self):
+        with patch.object(RestApiHandler, 'write_response') as response_mock:
+            MockRestApiServer(RestApiHandler, 'GET /metrics')
+            self.assertIn('patroni_restapi_certificate_expiry{scope="dummy",name="test"} 1786828238',
+                          response_mock.call_args[0][1])
+
+        with patch.object(RestApiHandler, 'write_response') as response_mock:
+            MockRestApiServer(RestApiHandler, 'GET /metrics',
+                              {'listen': '127.0.0.1:8008', 'auth': 'test:test'})
+            self.assertNotIn('patroni_restapi_certificate_expiry', response_mock.call_args[0][1])
 
     @patch.object(MockPatroni, 'dcs')
     def test_do_PATCH_config(self, mock_dcs):
@@ -673,7 +800,10 @@ class TestRestApiHandler(unittest.TestCase):
         with patch.object(RestApiHandler, 'write_response') as response_mock:
             dcs.get_cluster.side_effect = [cluster]
             MockRestApiServer(RestApiHandler, request)
-            response_mock.assert_called_with(503, 'Switchover status unknown')
+            response_mock.assert_called_with(
+                503,
+                'Switchover status unknown after 20 seconds; operation may still be in progress'
+            )
 
         # Switchover to a node different from the candidate specified
         with patch.object(RestApiHandler, 'write_response') as response_mock:
@@ -740,6 +870,28 @@ class TestRestApiHandler(unittest.TestCase):
             MockRestApiServer(RestApiHandler, request + '2010-02-29T18:13:30.568224+01:00"}')
             response_mock.assert_called_with(
                 422, 'Unable to parse scheduled timestamp. It should be in an unambiguous format, e.g. ISO 8601')
+
+        # [Multi-site switchover]
+
+        # site and candidate
+        request = post + '114\n\n{"leader": "postgresql1", "candidate": "postgresql2", "site": "dc1"}'
+        with patch.object(RestApiHandler, 'write_response') as response_mock:
+            MockRestApiServer(RestApiHandler, request)
+            dcs.manual_failover.assert_called_with('postgresql1', 'postgresql2', scheduled_at=None, site=None)
+
+        # no members in site
+        request = post + '53\n\n{"leader": "postgresql1", "site": "dc1"}'
+        with patch.object(RestApiHandler, 'write_response') as response_mock:
+            MockRestApiServer(RestApiHandler, request)
+            response_mock.assert_called_with(412, 'switchover is not possible: can not find members in site dc1')
+
+            cluster.members = [Member(0, 'postgresql0', 30, {'api_url': 'http', 'site': 'dc1'}),
+                               Member(0, 'postgresql2', 30, {'api_url': 'http'})]
+            cluster2.leader.name = 'postgresql0'
+            dcs.get_cluster.side_effect = [cluster, cluster2]
+            dcs.manual_failover.return_value = True
+            MockRestApiServer(RestApiHandler, request)
+            response_mock.assert_called_with(200, 'Successfully switched over to "postgresql0"')
 
     def test_do_POST_failover(self):
         post = 'POST /failover HTTP/1.0' + self._authorization + '\nContent-Length: '

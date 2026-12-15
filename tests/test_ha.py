@@ -34,6 +34,7 @@ from . import MockPostmaster, PostgresInit, psycopg_connect, requests_get
 from .test_etcd import etcd_read, etcd_write, socket_getaddrinfo
 
 SYSID = '12345678901'
+LAST_MODIFIED = '2100-01-01T00:00:00+00:00'
 
 
 def true(*args, **kwargs):
@@ -49,7 +50,8 @@ def get_cluster(initialize, leader, members, failover, sync, cluster_config=None
     history = TimelineHistory(1, '[[1,67197376,"no recovery target specified","' + t + '","foo"]]',
                               [(1, 67197376, 'no recovery target specified', t, 'foo')])
     cluster_config = cluster_config or ClusterConfig(1, {'check_timeline': True, 'member_slots_ttl': 0}, 1)
-    return Cluster(initialize, cluster_config, leader, Status(10, None, []), members, failover, sync, history, failsafe)
+    return Cluster(initialize, cluster_config, leader,
+                   Status(10, None, [], 'dc1'), members, failover, sync, history, failsafe)
 
 
 def get_cluster_not_initialized_without_leader(cluster_config=None):
@@ -63,15 +65,18 @@ def get_cluster_bootstrapping_without_leader(cluster_config=None):
 def get_cluster_initialized_without_leader(leader=False, failover=None, sync=None, cluster_config=None, failsafe=False):
     m1 = Member(0, 'leader', 28, {'conn_url': 'postgres://replicator:rep-pass@127.0.0.1:5435/postgres',
                                   'api_url': 'http://127.0.0.1:8008/patroni', 'xlog_location': 4,
-                                  'role': PostgresqlRole.PRIMARY, 'state': 'running'})
+                                  'role': PostgresqlRole.PRIMARY, 'state': 'running', 'site': 'dc1',
+                                  'last_modified': LAST_MODIFIED})
     leader = Leader(0, 0, m1 if leader else Member(0, '', 28, {}))
     m2 = Member(0, 'other', 28, {'conn_url': 'postgres://replicator:rep-pass@127.0.0.1:5436/postgres',
                                  'api_url': 'http://127.0.0.1:8011/patroni',
                                  'state': 'running',
+                                 'site': 'dc1',
                                  'pause': True,
                                  'tags': {'clonefrom': True},
                                  'scheduled_restart': {'schedule': "2100-01-01 10:53:07.560445+00:00",
-                                                       'postgres_version': '99.0.0'}})
+                                                       'postgres_version': '99.0.0'},
+                                 'last_modified': LAST_MODIFIED})
     syncstate = SyncState(0 if sync else None, sync and sync[0],
                           sync and sync[1], sync[2] if sync and len(sync) > 2 else 0)
     failsafe = {m.name: m.api_url for m in (m1, m2)} if failsafe else None
@@ -112,7 +117,7 @@ def _check_timeline_and_lsn(self, *args):
 def get_node_status(reachable=True, in_recovery=True, dcs_last_seen=0,
                     timeline=2, wal_position=10, nofailover=False,
                     watchdog_failed=False, failover_priority=1, sync_priority=1,
-                    replay_lsn=None):
+                    site='dc1', replay_lsn=None):
     def fetch_node_status(e):
         tags = {}
         if nofailover:
@@ -121,7 +126,7 @@ def get_node_status(reachable=True, in_recovery=True, dcs_last_seen=0,
         tags['sync_priority'] = sync_priority
         return _MemberStatus(e, reachable, in_recovery, wal_position,
                              {'tags': tags, 'watchdog_failed': watchdog_failed,
-                              'dcs_last_seen': dcs_last_seen, 'timeline': timeline,
+                              'dcs_last_seen': dcs_last_seen, 'timeline': timeline, 'site': site,
                               **({'wal': {'replayed_location': replay_lsn}} if replay_lsn is not None else {})})
     return fetch_node_status
 
@@ -180,6 +185,7 @@ zookeeper:
         self.request = lambda *args, **kwargs: requests_get(args[0].api_url, *args[1:], **kwargs)
         self.failover_priority = 1
         self.sync_priority = 1
+        self.site = 'dc1'
 
 
 def run_async(self, action, func, args=()):
@@ -277,6 +283,53 @@ class TestHa(PostgresInit):
         self.p.set_role(PostgresqlRole.PRIMARY)
         self.ha.dcs.touch_member = true
         self.ha.touch_member()
+
+    @patch('patroni.postgresql.Postgresql.replication_state', Mock(return_value='streaming'))
+    @patch.object(Postgresql, 'received_timeline', Mock(return_value=None))
+    def test_touch_member_xlog_cache_ttl(self):
+        self.ha.patroni.config._Config__effective_configuration['xlog_cache_ttl'] = 60
+        self.p._major_version = 110000
+        self.p.is_primary = false
+        base_position = (0, 10, 0, 0, 0)
+        self.p.timeline_wal_position = Mock(return_value=base_position)
+        self.p.replica_cached_timeline = Mock(return_value=0)
+        self.ha.dcs.touch_member = Mock(return_value=True)
+
+        self.assertTrue(self.ha.touch_member())
+        self.assertEqual(self.ha.dcs.touch_member.call_count, 1)
+        last_call_data = self.ha.dcs.touch_member.call_args[0][0]
+        self.assertIn('last_modified', last_call_data)
+        first_last_modified = last_call_data['last_modified']
+        self.assertEqual(self.ha._last_member_data['last_modified'], first_last_modified)
+
+        # identical payload should refresh DCS but keep timestamp
+        self.p.timeline_wal_position = Mock(return_value=base_position)
+        self.assertTrue(self.ha.touch_member())
+        self.assertEqual(self.ha.dcs.touch_member.call_count, 2)
+        self.assertEqual(self.ha._last_member_data['last_modified'], first_last_modified)
+
+        new_position = (0, 10, 0, 1, 1)
+        self.p.timeline_wal_position = Mock(return_value=new_position)
+        self.assertTrue(self.ha.touch_member())
+        self.assertEqual(self.ha.dcs.touch_member.call_count, 3)
+        self.assertEqual(self.ha._last_member_data['last_modified'], first_last_modified)
+
+        newest_position = (0, 30, 0, 2, 2)
+        self.p.timeline_wal_position = Mock(return_value=newest_position)
+        cached_timestamp = self.ha._last_member_data_timestamp
+        # mock time to advance past the xlog ttl
+        mock_time = [cached_timestamp + 120.0] * 3
+        with patch('patroni.ha.time.time', side_effect=mock_time):
+            self.assertTrue(self.ha.touch_member())
+            self.assertEqual(self.ha.dcs.touch_member.call_count, 4)
+            second_last_modified = self.ha.dcs.touch_member.call_args[0][0]['last_modified']
+        self.assertNotEqual(first_last_modified, second_last_modified)
+
+        latest_position = (0, 40, 0, 3, 3)
+        self.p.timeline_wal_position = Mock(return_value=latest_position)
+        self.assertTrue(self.ha.touch_member())
+        self.assertEqual(self.ha.dcs.touch_member.call_count, 5)
+        self.assertEqual(self.ha._last_member_data['last_modified'], second_last_modified)
 
     def test_is_leader(self):
         self.assertFalse(self.ha.is_leader())
@@ -494,6 +547,10 @@ class TestHa(PostgresInit):
         with patch.object(Watchdog, 'keepalive') as mock_keepalive:
             self.assertEqual(self.ha.run_cycle(), 'acquired session lock as a leader')
             mock_keepalive.assert_called_once_with()
+            # primary_race_backoff doesn't postpone the keepalive
+            with patch.object(global_config.__class__, 'primary_race_backoff', PropertyMock(return_value=3)):
+                self.assertEqual(self.ha.run_cycle(), 'acquired session lock as a leader')
+            self.assertEqual(mock_keepalive.call_count, 2)
 
     def test_leader_race_with_deferred_watchdog_config(self):
         # After running as a primary with the watchdog mode off the watchdog stays active without a device,
@@ -508,7 +565,7 @@ class TestHa(PostgresInit):
         device.close.side_effect = lambda: setattr(device, 'is_running', False)
         # the watchdog isn't healthy, but a manual failover candidate skips the check
         self.p.is_primary = false
-        self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, '', self.p.name, None))
+        self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, '', self.p.name, None, None))
         with patch('patroni.watchdog.base.WatchdogConfig.get_impl', Mock(return_value=device)):
             self.assertEqual(self.ha.run_cycle(), 'Not promoting self because watchdog could not be activated')
         self.assertFalse(device.is_running)
@@ -914,6 +971,38 @@ class TestHa(PostgresInit):
         self.ha.cluster = get_cluster_not_initialized_without_leader()
         self.assertEqual(self.ha.bootstrap(), 'failed to acquire initialize lock')
 
+    def test_bootstrap_from_local_member(self):
+        me = Member(0, 'postgresql0', 28, {'conn_url': 'postgres://replicator:rep-pass@127.0.0.1:5434/postgres',
+                    'state': PostgresqlState.RUNNING, 'site': 'dc1', 'tags': {'clonefrom': True}})
+        one = Member(0, 'one', 28, {'xlog_location': 100, 'state': PostgresqlState.RUNNING,
+                                    'conn_url': 'postgres://replicator:rep-pass@127.0.0.1:5435/postgres',
+                                    'site': 'dc1', 'tags': {'clonefrom': True}})
+        another = Member(0, 'another', 28, {'conn_url': 'postgres://replicator:rep-pass@127.0.0.1:5433/postgres',
+                                            'state': PostgresqlState.RUNNING, 'site': 'dc1',
+                                            'tags': {'clonefrom': True}})
+        yetanother = Member(0, 'yetanother', 28, {'conn_url': 'postgres://replicator:rep-pass@127.0.0.1:5433/postgres',
+                                                  'state': PostgresqlState.RUNNING, 'site': 'dc2',
+                                                  'tags': {'clonefrom': True}})
+        self.ha.cluster = Cluster(True, {}, Leader(-1, 28, one), Status(0, {}, [], 'dc1'),
+                                  [me, one, another, yetanother], None, SyncState.empty(), None, None, None)
+        global_config.update(self.ha.cluster)
+        self.assertEqual(self.ha.bootstrap(), "trying to bootstrap from replica 'another'")
+
+        # only leader is left locally
+        self.ha.cluster.members[2].data['site'] = 'dc2'
+        global_config.update(self.ha.cluster)
+        self.assertEqual(self.ha.bootstrap(), "trying to bootstrap from leader 'one'")
+
+        # all are remote
+        self.ha.cluster.members[1].data['site'] = 'dc2'
+        self.ha.cluster.members.pop(2)
+        self.assertEqual(self.ha.bootstrap(), "trying to bootstrap from replica 'yetanother'")
+
+        # I do not have site, choose replica with site specified instead of leader with no site
+        self.ha.patroni.site = None
+        self.ha.cluster.members[2].data['site'] = None
+        self.assertEqual(self.ha.bootstrap(), "trying to bootstrap from replica 'yetanother'")
+
     @patch('patroni.psycopg.connect', psycopg_connect)
     @patch('patroni.postgresql.mpp.citus.connect', psycopg_connect)
     @patch('patroni.postgresql.mpp.citus.quote_ident', Mock())
@@ -962,6 +1051,44 @@ class TestHa(PostgresInit):
             load.assert_called_once_with()
         self.ha._async_executor.schedule('reinitialize')
         self.assertIsNotNone(self.ha.reinitialize())
+
+        # multi-site reinit
+        me = Member(0, 'postgresql0', 28, {'conn_url': 'postgres://replicator:rep-pass@127.0.0.1:5434/postgres',
+                                           'state': PostgresqlState.RUNNING, 'site': 'dc1',
+                                           'tags': {'clonefrom': True}})
+        one = Member(0, 'one', 28, {'xlog_location': 100, 'state': PostgresqlState.RUNNING,
+                                    'conn_url': 'postgres://replicator:rep-pass@127.0.0.1:5435/postgres',
+                                    'site': 'dc1', 'tags': {'clonefrom': True}})
+        another = Member(0, 'another', 28, {'conn_url': 'postgres://replicator:rep-pass@127.0.0.1:5433/postgres',
+                                            'state': PostgresqlState.RUNNING, 'site': 'dc1',
+                                            'tags': {'clonefrom': True}})
+        yetanother = Member(0, 'yetanother', 28, {'conn_url': 'postgres://replicator:rep-pass@127.0.0.1:5433/postgres',
+                                                  'state': PostgresqlState.RUNNING, 'site': 'dc2',
+                                                  'tags': {'clonefrom': True}})
+        self.ha.cluster = Cluster(True, {}, Leader(-1, 28, one), Status(0, {}, [], 'dc1'),
+                                  [me, one, another, yetanother], None, SyncState.empty(), None, None, None)
+        global_config.update(self.ha.cluster)
+        self.ha._async_executor._scheduled_action = None
+        with patch('patroni.ha.logger.info') as mock_info:
+            # local replica
+            self.assertIsNone(self.ha.reinitialize())
+            self.assertEqual(mock_info.call_args_list[0][0],
+                             ('bootstrapped %s', "from replica 'another'"))
+
+            # only leader is left locally
+            mock_info.reset_mock()
+            self.ha.cluster.members[2].data['site'] = 'dc2'
+            self.assertIsNone(self.ha.reinitialize())
+            self.assertEqual(mock_info.call_args_list[0][0],
+                             ('bootstrapped %s', "from leader 'one'"))
+
+            # all are remote
+            mock_info.reset_mock()
+            self.ha.cluster.members[1].data['site'] = 'dc2'
+            self.ha.cluster.members.pop(2)
+            self.assertIsNone(self.ha.reinitialize())
+            self.assertEqual(mock_info.call_args_list[0][0],
+                             ('bootstrapped %s', "from replica 'yetanother'"))
 
         self.ha.state_handler.name = self.ha.cluster.leader.name
         self.assertIsNotNone(self.ha.reinitialize())
@@ -1122,20 +1249,24 @@ class TestHa(PostgresInit):
 
         # to me
         with patch('patroni.ha.logger.warning') as mock_warning:
-            self.ha.cluster = get_cluster_initialized_with_leader(Failover(0, '', self.p.name, None))
+            self.ha.cluster = get_cluster_initialized_with_leader(Failover(0, '', self.p.name, None, None))
             self.assertEqual(self.ha.run_cycle(), 'no action. I am (postgresql0), the leader with the lock')
             mock_warning.assert_called_with('%s: I am already the leader, no need to %s', 'manual failover', 'failover')
 
+        # to a site with no members
+        self.ha.cluster = get_cluster_initialized_with_leader(Failover(0, '', 'dc3', None, None))
+        self.assertEqual(self.ha.run_cycle(), 'no action. I am (postgresql0), the leader with the lock')
+
         # to a non-existent candidate
         with patch('patroni.ha.logger.warning') as mock_warning:
-            self.ha.cluster = get_cluster_initialized_with_leader(Failover(0, '', 'blabla', None))
+            self.ha.cluster = get_cluster_initialized_with_leader(Failover(0, '', 'blabla', None, None))
             self.assertEqual(self.ha.run_cycle(), 'no action. I am (postgresql0), the leader with the lock')
             mock_warning.assert_called_with(
                 '%s: no healthy members found, %s is not possible', 'manual failover', 'failover')
 
         # to an existent candidate
         self.ha.fetch_node_status = get_node_status()
-        self.ha.cluster = get_cluster_initialized_with_leader(Failover(0, '', 'b', None))
+        self.ha.cluster = get_cluster_initialized_with_leader(Failover(0, '', 'b', None, None))
         self.ha.cluster.members.append(Member(0, 'b', 28, {'api_url': 'http://127.0.0.1:8011/patroni'}))
         self.assertEqual(self.ha.run_cycle(), 'manual failover: demoting myself')
 
@@ -1163,13 +1294,17 @@ class TestHa(PostgresInit):
 
         # different leader specified in failover key, no candidate
         with patch('patroni.ha.logger.warning') as mock_warning:
-            self.ha.cluster = get_cluster_initialized_with_leader(Failover(0, 'blabla', '', None))
+            self.ha.cluster = get_cluster_initialized_with_leader(Failover(0, 'blabla', '', None, None))
             self.assertEqual(self.ha.run_cycle(), 'no action. I am (postgresql0), the leader with the lock')
             mock_warning.assert_called_with(
                 '%s: leader name does not match: %s != %s', 'switchover', 'blabla', 'postgresql0')
 
+        # to a site with no members
+        self.ha.cluster = get_cluster_initialized_with_leader(Failover(0, self.p.name, 'dc3', None, None))
+        self.assertEqual(self.ha.run_cycle(), 'no action. I am (postgresql0), the leader with the lock')
+
         # no candidate
-        self.ha.cluster = get_cluster_initialized_with_leader(Failover(0, self.p.name, '', None))
+        self.ha.cluster = get_cluster_initialized_with_leader(Failover(0, self.p.name, '', None, None))
         self.assertEqual(self.ha.run_cycle(), 'switchover: demoting myself')
 
         self.ha._rewind.rewind_or_reinitialize_needed_and_possible = true
@@ -1177,6 +1312,7 @@ class TestHa(PostgresInit):
 
         # other members with failover_limitation_s
         with patch('patroni.ha.logger.info') as mock_info:
+            self.ha.cluster.members[0].data['api_url'] = None  # to test is_eligible
             self.ha.fetch_node_status = get_node_status(nofailover=True)
             self.assertEqual(self.ha.run_cycle(), 'no action. I am (postgresql0), the leader with the lock')
             self.assertEqual(mock_info.call_args_list[0][0][0::2], ('Member %s is %s', 'not allowed to promote'))
@@ -1205,27 +1341,27 @@ class TestHa(PostgresInit):
         # switchover scheduled time must include timezone
         with patch('patroni.ha.logger.warning') as mock_warning:
             scheduled = datetime.datetime.now()
-            self.ha.cluster = get_cluster_initialized_with_leader(Failover(0, self.p.name, 'blabla', scheduled))
+            self.ha.cluster = get_cluster_initialized_with_leader(Failover(0, self.p.name, 'blabla', scheduled, None))
             self.assertEqual(self.ha.run_cycle(), 'no action. I am (postgresql0), the leader with the lock')
             self.assertIn('Incorrect value of scheduled_at: %s', mock_warning.call_args_list[0][0])
 
         # scheduled now
         scheduled = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=tzutc)
-        self.ha.cluster = get_cluster_initialized_with_leader(Failover(0, self.p.name, 'b', scheduled))
+        self.ha.cluster = get_cluster_initialized_with_leader(Failover(0, self.p.name, 'b', scheduled, None))
         self.ha.cluster.members.append(Member(0, 'b', 28, {'api_url': 'http://127.0.0.1:8011/patroni'}))
         self.assertEqual('switchover: demoting myself', self.ha.run_cycle())
 
         # scheduled in the future
         with patch('patroni.ha.logger.info') as mock_info:
             scheduled = scheduled + datetime.timedelta(seconds=30)
-            self.ha.cluster = get_cluster_initialized_with_leader(Failover(0, self.p.name, 'blabla', scheduled))
+            self.ha.cluster = get_cluster_initialized_with_leader(Failover(0, self.p.name, 'blabla', scheduled, None))
             self.assertEqual('no action. I am (postgresql0), the leader with the lock', self.ha.run_cycle())
             self.assertIn('Awaiting %s at %s (in %.0f seconds)', mock_info.call_args_list[0][0])
 
         # stale value
         with patch('patroni.ha.logger.warning') as mock_warning:
             scheduled = scheduled + datetime.timedelta(seconds=-600)
-            self.ha.cluster = get_cluster_initialized_with_leader(Failover(0, self.p.name, 'b', scheduled))
+            self.ha.cluster = get_cluster_initialized_with_leader(Failover(0, self.p.name, 'b', scheduled, None))
             self.ha.cluster.members.append(Member(0, 'b', 28, {'api_url': 'http://127.0.0.1:8011/patroni'}))
             self.assertEqual('no action. I am (postgresql0), the leader with the lock', self.ha.run_cycle())
             self.assertIn('Found a stale %s value, cleaning up: %s', mock_warning.call_args_list[0][0])
@@ -1235,7 +1371,7 @@ class TestHa(PostgresInit):
         self.ha.is_paused = true
 
         # no candidate
-        self.ha.cluster = get_cluster_initialized_with_leader(Failover(0, self.p.name, '', None))
+        self.ha.cluster = get_cluster_initialized_with_leader(Failover(0, self.p.name, '', None, None))
         with patch('patroni.ha.logger.warning') as mock_warning:
             self.assertEqual('PAUSE: no action. I am (postgresql0), the leader with the lock', self.ha.run_cycle())
             mock_warning.assert_called_with(
@@ -1247,7 +1383,7 @@ class TestHa(PostgresInit):
         self.ha.is_paused = true
 
         # failover from me, candidate is healthy
-        self.ha.cluster = get_cluster_initialized_with_leader(Failover(0, None, 'b', None))
+        self.ha.cluster = get_cluster_initialized_with_leader(Failover(0, None, 'b', None, None))
         self.ha.cluster.members.append(Member(0, 'b', 28, {'api_url': 'http://127.0.0.1:8011/patroni'}))
         self.assertEqual('PAUSE: manual failover: demoting myself', self.ha.run_cycle())
         self.ha.cluster.members.pop()
@@ -1262,7 +1398,8 @@ class TestHa(PostgresInit):
         self.ha.has_lock = true
 
         # the candidate is not in sync members but we allow failover to an async candidate
-        self.ha.cluster = get_cluster_initialized_with_leader(Failover(0, None, 'b', None), sync=(self.p.name, 'a'))
+        self.ha.cluster = get_cluster_initialized_with_leader(Failover(0, None, 'b', None, None),
+                                                              sync=(self.p.name, 'a'))
         self.ha.cluster.members.append(Member(0, 'b', 28, {'api_url': 'http://127.0.0.1:8011/patroni'}))
         self.assertEqual('manual failover: demoting myself', self.ha.run_cycle())
         self.ha.cluster.members.pop()
@@ -1277,7 +1414,7 @@ class TestHa(PostgresInit):
 
         # candidate specified is not in sync members
         with patch('patroni.ha.logger.warning') as mock_warning:
-            self.ha.cluster = get_cluster_initialized_with_leader(Failover(0, self.p.name, 'a', None),
+            self.ha.cluster = get_cluster_initialized_with_leader(Failover(0, self.p.name, 'a', None, None),
                                                                   sync=(self.p.name, 'blabla'))
             self.assertEqual('no action. I am (postgresql0), the leader with the lock', self.ha.run_cycle())
             self.assertEqual(mock_warning.call_args_list[0][0],
@@ -1285,7 +1422,7 @@ class TestHa(PostgresInit):
 
         # the candidate is in sync members and is healthy
         self.ha.fetch_node_status = get_node_status(wal_position=305419896)
-        self.ha.cluster = get_cluster_initialized_with_leader(Failover(0, self.p.name, 'a', None),
+        self.ha.cluster = get_cluster_initialized_with_leader(Failover(0, self.p.name, 'a', None, None),
                                                               sync=(self.p.name, 'a'))
         self.ha.cluster.members.append(Member(0, 'a', 28, {'api_url': 'http://127.0.0.1:8011/patroni'}))
         self.assertEqual('switchover: demoting myself', self.ha.run_cycle())
@@ -1302,7 +1439,7 @@ class TestHa(PostgresInit):
 
         # failover to another member, fetch_node_status for candidate fails
         with patch('patroni.ha.logger.warning') as mock_warning:
-            self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, '', 'leader', None))
+            self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, '', 'leader', None, None))
             self.assertEqual(self.ha.run_cycle(), 'promoted self to leader by acquiring session lock')
             self.assertEqual(mock_warning.call_args_list[1][0],
                              ('%s: member %s is %s', 'manual failover', 'leader', 'not reachable'))
@@ -1314,13 +1451,13 @@ class TestHa(PostgresInit):
 
         # set nofailover flag to True for all members of the cluster
         # this should elect the current member, as we are not going to call the API for it.
-        self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, '', 'other', None))
+        self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, '', 'other', None, None))
         self.ha.fetch_node_status = get_node_status(nofailover=True)
         self.assertEqual(self.ha.run_cycle(), 'promoted self to leader by acquiring session lock')
 
         # failover to me but I am set to nofailover. In no case I should be elected as a leader
         self.p.set_role(PostgresqlRole.REPLICA)
-        self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, '', 'postgresql0', None))
+        self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, '', 'postgresql0', None, None))
         self.ha.patroni.nofailover = True
         self.assertEqual(self.ha.run_cycle(), 'following a different leader because I am not allowed to promote')
 
@@ -1328,7 +1465,7 @@ class TestHa(PostgresInit):
 
         # failover to another member that is on an older timeline (only failover_limitation() is checked)
         with patch('patroni.ha.logger.info') as mock_info:
-            self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, '', 'b', None))
+            self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, '', 'b', None, None))
             self.ha.cluster.members.append(Member(0, 'b', 28, {'api_url': 'http://127.0.0.1:8011/patroni'}))
             self.ha.fetch_node_status = get_node_status(timeline=1)
             self.assertEqual(self.ha.run_cycle(), 'following a different leader because i am not the healthiest node')
@@ -1347,7 +1484,7 @@ class TestHa(PostgresInit):
 
         # I was the leader, other members are healthy
         self.ha.fetch_node_status = get_node_status()
-        self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, self.p.name, '', None))
+        self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, self.p.name, '', None, None))
         self.assertEqual(self.ha.run_cycle(), 'following a different leader because i am not the healthiest node')
 
         # I was the leader, I am the only healthy member
@@ -1356,20 +1493,47 @@ class TestHa(PostgresInit):
             self.assertEqual(self.ha.run_cycle(), 'promoted self to leader by acquiring session lock')
             self.assertEqual(mock_info.call_args_list[0][0][0::2], ('Member %s is %s', 'not reachable'))
 
+        # same but with no members in target failover site
+        with patch('patroni.ha.logger.info') as mock_info:
+            self.ha.fetch_node_status = get_node_status(reachable=False)
+            self.p.set_role(PostgresqlRole.REPLICA)
+            self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, self.p.name, '', None, 'dc2'))
+            self.assertEqual(self.ha.run_cycle(), 'promoted self to leader by acquiring session lock')
+
+        # switchover to a different site
+        with patch('patroni.ha.logger.info') as mock_info:
+            self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, 'leader', None, None, 'dc2'))
+            self.ha.cluster.members[1].data['site'] = 'dc2'
+            self.ha.fetch_node_status = get_node_status(site='dc2')
+            self.p.set_role(PostgresqlRole.REPLICA)
+            self.assertEqual(self.ha.run_cycle(), 'following a different leader because i am not the healthiest node')
+            mock_info.assert_called_with('%s to the requested site %s is possible, while my site is %s',
+                                         'Switchover', 'dc2', 'dc1')
+
+        # switchover to my site
+        with patch('patroni.ha.logger.info') as mock_info:
+            self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, 'leader', None, None, 'dc1'))
+            self.assertEqual(self.ha.run_cycle(), 'promoted self to leader by acquiring session lock')
+
     def test_manual_failover_process_no_leader_in_synchronous_mode(self):
         self.ha.is_synchronous_mode = true
         self.p.is_primary = false
         self.ha.fetch_node_status = get_node_status(nofailover=True)  # other nodes are not healthy
 
         # manual failover when our name (postgresql0) isn't in the /sync key and the candidate node is not available
-        self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, '', 'other', None),
+        self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, '', 'other', None, None),
+                                                                 sync=('leader1', 'blabla'))
+        self.assertEqual(self.ha.run_cycle(), 'following a different leader because i am not the healthiest node')
+
+        # to my site, but my name is not in sync nodes list
+        self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, '', None, None, 'dc1'),
                                                                  sync=('leader1', 'blabla'))
         self.assertEqual(self.ha.run_cycle(), 'following a different leader because i am not the healthiest node')
 
         # manual failover when the candidate node isn't available but our name is in the /sync key
         # while other sync node is nofailover
         with patch('patroni.ha.logger.warning') as mock_warning:
-            self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, '', 'other', None),
+            self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, '', 'other', None, None),
                                                                      sync=('leader1', 'postgresql0'))
             self.ha.dcs.write_sync_state = Mock(return_value=SyncState.empty())
             self.assertEqual(self.ha.run_cycle(), 'promoted self to leader by acquiring session lock')
@@ -1379,7 +1543,7 @@ class TestHa(PostgresInit):
         # manual failover to our node (postgresql0),
         # which name is not in sync nodes list (some sync nodes are available)
         self.p.set_role(PostgresqlRole.REPLICA)
-        self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, '', 'postgresql0', None),
+        self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, '', 'postgresql0', None, None),
                                                                  sync=('leader1', 'other'))
         self.assertEqual(self.ha.run_cycle(), 'promoted self to leader by acquiring session lock')
 
@@ -1388,21 +1552,28 @@ class TestHa(PostgresInit):
         self.p.is_primary = false
 
         # to a specific node, which name doesn't match our name (postgresql0)
-        self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, 'leader', 'other', None))
+        self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, 'leader', 'other', None, None),
+                                                                 sync=('leader1', 'blabla'))
+        self.assertEqual(self.ha.run_cycle(), 'following a different leader because i am not the healthiest node')
+
+        # to my site, but my name is not in sync nodes list
+        self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, 'leader', None, None, 'dc1'),
+                                                                 sync=('leader1', 'blabla'))
         self.assertEqual(self.ha.run_cycle(), 'following a different leader because i am not the healthiest node')
 
         # to our node (postgresql0), which name is not in sync nodes list
-        self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, 'leader', 'postgresql0', None),
+        self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, 'leader', 'postgresql0',
+                                                                                   None, None),
                                                                  sync=('leader1', 'blabla'))
         self.assertEqual(self.ha.run_cycle(), 'following a different leader because i am not the healthiest node')
 
         # without candidate, our name (postgresql0) is not in the sync nodes list
-        self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, 'leader', '', None),
+        self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, 'leader', '', None, None),
                                                                  sync=('leader', 'blabla'))
         self.assertEqual(self.ha.run_cycle(), 'following a different leader because i am not the healthiest node')
 
         # switchover from a specific leader, but the only sync node (us, postgresql0) has nofailover tag
-        self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, 'leader', '', None),
+        self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, 'leader', '', None, None),
                                                                  sync=('postgresql0', None))
         self.ha.patroni.nofailover = True
         self.assertEqual(self.ha.run_cycle(), 'following a different leader because I am not allowed to promote')
@@ -1412,19 +1583,20 @@ class TestHa(PostgresInit):
 
         # I am running as primary, cluster is unlocked, the candidate is allowed to promote
         # but we are in pause
-        self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, '', 'other', None))
+        self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, '', 'other', None, None))
         self.assertEqual(self.ha.run_cycle(), 'PAUSE: continue to run as primary without lock')
 
     def test_manual_switchover_process_no_leader_in_pause(self):
         self.ha.is_paused = true
 
         # I am running as primary, cluster is unlocked, no candidate specified
-        self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, 'leader', '', None))
+        self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, 'leader', '', None, None))
         self.assertEqual(self.ha.run_cycle(), 'PAUSE: continue to run as primary without lock')
 
         # the candidate is not running
         with patch('patroni.ha.logger.warning') as mock_warning:
-            self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, 'leader', 'blabla', None))
+            self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, 'leader', 'blabla',
+                                                                                       None, None))
             self.assertEqual('PAUSE: acquired session lock as a leader', self.ha.run_cycle())
             self.assertEqual(
                 mock_warning.call_args_list[0][0],
@@ -1433,8 +1605,16 @@ class TestHa(PostgresInit):
         # switchover to me, I am not leader
         self.p.is_primary = false
         self.p.set_role(PostgresqlRole.REPLICA)
-        self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, 'leader', self.p.name, None))
+        self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, 'leader', self.p.name,
+                                                                                   None, None))
         self.assertEqual(self.ha.run_cycle(), 'PAUSE: promoted self to leader by acquiring session lock')
+
+        # to my site
+        self.p.is_primary = false
+        self.p.set_role(PostgresqlRole.REPLICA)
+        self.ha.patroni.site = 'dc2'
+        self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, 'leader', None, None, 'dc2'))
+        self.assertEqual(self.ha.run_cycle(), 'PAUSE: no action. I am (postgresql0)')
 
     def test_is_healthiest_node(self):
         self.ha.is_failsafe_mode = true
@@ -1498,6 +1678,52 @@ class TestHa(PostgresInit):
         self.ha.patroni.nofailover = None
         self.ha.patroni.failover_priority = 0
         self.assertFalse(self.ha._is_healthiest_node(self.ha.old_cluster.members))
+        # multisite
+        with patch('patroni.ha.logger.info') as mock_info, \
+             patch('patroni.postgresql.Postgresql.last_operation', return_value=12):
+            # local failover to my site (other node is nofailover)
+            self.ha.fetch_node_status = get_node_status(wal_position=12, nofailover=True)
+            self.assertTrue(self.ha._is_healthiest_node(self.ha.old_cluster.members))
+            mock_info.reset_mock()
+
+            self.ha.patroni.site = 'dc2'
+            # no eligible local memebers (local node is nofailover)
+            self.assertTrue(self.ha._is_healthiest_node(self.ha.old_cluster.members))
+            self.assertEqual(mock_info.call_args_list[0][0],
+                             ('No members in the curent site. Performing cross-site %s', 'failover'))
+            mock_info.reset_mock()
+            # local node is behind some remote node (me), lag is tolerable
+            self.ha.fetch_node_status = get_node_status(wal_position=10)
+            self.assertTrue(self.ha._is_healthiest_node(self.ha.old_cluster.members))
+            self.assertEqual(mock_info.call_args_list[0][0],
+                             ('No members in the curent site. Performing cross-site %s', 'failover'))
+            mock_info.reset_mock()
+            # local failover possible (although my failover priority is higher)
+            self.ha.patroni.failover_priority = 2
+            self.ha.fetch_node_status = get_node_status(wal_position=12, failover_priority=1)
+            self.assertFalse(self.ha._is_healthiest_node(self.ha.old_cluster.members))
+            self.assertEqual(mock_info.call_args_list[0][0],
+                             ('Local %s in the current site %s is possible, while my site is %s',
+                              'failover', 'dc1', 'dc2'))
+            # manual switchover to a site
+            # to my site
+            mock_info.reset_mock()
+            self.ha.fetch_node_status = get_node_status(wal_position=12, site='dc2')
+            self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, 'leader', None, None, 'dc2'))
+            self.assertTrue(self.ha._is_healthiest_node(self.ha.old_cluster.members))
+            # to a remote site with no eligible members, while I am in another remote site
+            self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, 'leader', None, None, 'dc3'))
+            self.assertTrue(self.ha._is_healthiest_node(self.ha.old_cluster.members))
+            # to a remote site, while I am in the last leader's site
+            self.ha.patroni.site = 'dc1'
+            self.assertFalse(self.ha._is_healthiest_node(self.ha.old_cluster.members))
+            self.assertEqual(mock_info.call_args_list[0][0],
+                             ('%s to the requested site %s is not possible, I am in the last leader\'s site '
+                              '%s, prefer failover to a remote site', 'switchover', 'dc3', 'dc1'))
+            # to the last leader's site with no eligible members, while I am in a remote site
+            self.ha.patroni.site = 'dc2'
+            self.ha.cluster = get_cluster_initialized_without_leader(failover=Failover(0, 'leader', None, None, 'dc1'))
+            self.assertTrue(self.ha._is_healthiest_node(self.ha.old_cluster.members))
 
     def test__is_healthiest_node_peer_on_older_timeline(self):
         self.p.is_primary = false
@@ -1539,6 +1765,22 @@ class TestHa(PostgresInit):
                 self.assertFalse(self.ha._is_healthiest_node(members))
 
             self.ha.fetch_node_status = get_node_status(in_recovery=False, timeline=2, replay_lsn=9)
+            self.assertFalse(self.ha._is_healthiest_node(members))
+
+            self.ha.patroni.site = 'dc2'
+            self.ha.fetch_node_status = get_node_status(timeline=3)
+            self.assertFalse(self.ha._is_healthiest_node(members))
+            self.ha.fetch_node_status = get_node_status(timeline=2, replay_lsn=9)
+            self.assertTrue(self.ha._is_healthiest_node(members))
+            self.ha.fetch_node_status = get_node_status(timeline=2, replay_lsn=8)
+            self.assertFalse(self.ha._is_healthiest_node(members))
+            self.ha.cluster = get_cluster_initialized_without_leader(
+                failover=Failover(0, 'leader', None, None, 'dc1'))
+            self.ha.fetch_node_status = get_node_status(timeline=3, site='dc1')
+            self.assertFalse(self.ha._is_healthiest_node(members))
+            self.ha.fetch_node_status = get_node_status(timeline=2, site='dc1', replay_lsn=9)
+            self.assertTrue(self.ha._is_healthiest_node(members))
+            self.ha.fetch_node_status = get_node_status(timeline=2, site='dc1', replay_lsn=8)
             self.assertFalse(self.ha._is_healthiest_node(members))
 
     def test__is_healthiest_node_peer_switchpoint_unknown(self):
@@ -1694,7 +1936,7 @@ class TestHa(PostgresInit):
         self.p.name = 'leader'
         self.ha.cluster = get_cluster_initialized_with_leader()
         self.assertEqual(self.ha.run_cycle(), 'PAUSE: removed leader lock because postgres is not running as primary')
-        self.ha.cluster = get_cluster_initialized_with_leader(Failover(0, '', self.p.name, None))
+        self.ha.cluster = get_cluster_initialized_with_leader(Failover(0, '', self.p.name, None, None))
         self.assertEqual(self.ha.run_cycle(), 'PAUSE: waiting to become primary after promote...')
 
     @patch('patroni.postgresql.mtime', Mock(return_value=1588316884))
@@ -1821,7 +2063,7 @@ class TestHa(PostgresInit):
     def test_manual_failover_while_starting(self):
         self.ha.has_lock = true
         self.p.check_for_startup = true
-        f = Failover(0, self.p.name, '', None)
+        f = Failover(0, self.p.name, '', None, None)
         self.ha.cluster = get_cluster_initialized_with_leader(f)
         self.ha.fetch_node_status = get_node_status()  # accessible, in_recovery
         self.assertEqual(self.ha.run_cycle(), 'switchover: demoting myself')
@@ -1949,7 +2191,6 @@ class TestHa(PostgresInit):
         mock_set_sync.assert_not_called()
 
         mock_set_sync.reset_mock()
-        mock_cfg_set_sync.reset_mock()
 
         # Test sync standby is replaced when switching standbys
         self.p.sync_handler.current_state = Mock(return_value=_SyncState('priority', 0, CaseInsensitiveSet(),
@@ -1972,7 +2213,6 @@ class TestHa(PostgresInit):
         mock_cfg_set_sync.assert_not_called()
 
         mock_set_sync.reset_mock()
-        mock_cfg_set_sync.reset_mock()
         # Test sync standby is not disabled when updating dcs fails
         self.ha.dcs.write_sync_state = Mock(return_value=None)
         self.ha.run_cycle()
@@ -1980,7 +2220,6 @@ class TestHa(PostgresInit):
         mock_cfg_set_sync.assert_not_called()
 
         mock_set_sync.reset_mock()
-        mock_cfg_set_sync.reset_mock()
         # Test changing sync standby
         self.ha.dcs.write_sync_state = Mock(return_value=SyncState.empty())
         self.ha.dcs.get_cluster = Mock(return_value=get_cluster_initialized_with_leader(sync=('leader', 'other')))
@@ -2008,15 +2247,32 @@ class TestHa(PostgresInit):
         self.ha.run_cycle()
         self.assertEqual(self.ha.dcs.write_sync_state.call_count, 2)
 
-        # Test sync set to '*' when synchronous_mode_strict is enabled
+        # Test that we stick with last known sync node when synchronous_mode_strict and no nodes available
         mock_set_sync.reset_mock()
-        mock_cfg_set_sync.reset_mock()
-        self.p.sync_handler.current_state = Mock(return_value=_SyncState('priority', 0, CaseInsensitiveSet(),
+        self.p.sync_handler.current_state = Mock(return_value=_SyncState('priority', 1, CaseInsensitiveSet(['other']),
                                                                          CaseInsensitiveSet(), CaseInsensitiveSet()))
         with patch.object(global_config.__class__, 'is_synchronous_mode_strict', PropertyMock(return_value=True)):
             self.ha.run_cycle()
-        mock_set_sync.assert_called_once_with(CaseInsensitiveSet('*'))
-        mock_cfg_set_sync.assert_not_called()
+        mock_set_sync.assert_not_called()
+
+        # Test sync set to '__patroni_strict_sync_replica_placeholder__' when synchronous_mode_strict is enabled
+        self.ha.cluster = get_cluster_initialized_with_leader(sync=('leader', None))
+        with patch.object(global_config.__class__, 'is_synchronous_mode_strict', PropertyMock(return_value=True)):
+            self.ha.run_cycle()
+        mock_set_sync.assert_called_once_with(CaseInsensitiveSet(), 1)
+
+        # Test ANY 1 (foo) -> foo transition
+        self.ha.cluster = get_cluster_initialized_with_leader(sync=('leader', 'foo'))
+        self.p.sync_handler.current_state = Mock(return_value=_SyncState('quorum', 1,
+                                                                         CaseInsensitiveSet(['foo']),
+                                                                         CaseInsensitiveSet(['foo']),
+                                                                         CaseInsensitiveSet(['foo'])))
+        self.ha.dcs.write_sync_state.reset_mock()
+        mock_set_sync.reset_mock()
+        self.ha.run_cycle()
+        self.ha.dcs.write_sync_state.assert_not_called()
+        self.assertEqual(mock_set_sync.call_count, 1)
+        self.assertEqual(mock_set_sync.call_args_list[0][0][0], CaseInsensitiveSet(['foo']))
 
         # Test the value configured by the user for synchronous_standby_names is used when synchronous mode is disabled
         self.ha.is_synchronous_mode = false
@@ -2042,8 +2298,8 @@ class TestHa(PostgresInit):
 
         # When we just became primary nobody is sync
         self.assertEqual(self.ha.enforce_primary_role('msg', 'promote msg'), 'promote msg')
-        mock_set_sync.assert_called_once_with(CaseInsensitiveSet(), 0)
-        mock_write_sync.assert_called_once_with('leader', None, 0, version=0)
+        mock_set_sync.assert_called_once_with(CaseInsensitiveSet(), None)
+        mock_write_sync.assert_called_once_with('leader', CaseInsensitiveSet(), 0, version=0)
 
         mock_set_sync.reset_mock()
 
@@ -2081,7 +2337,7 @@ class TestHa(PostgresInit):
         mock_acquire.assert_called_once()
         mock_follow.assert_not_called()
         mock_promote.assert_called_once()
-        mock_write_sync.assert_called_once_with('other', None, 0, version=0)
+        mock_write_sync.assert_called_once_with('other', CaseInsensitiveSet(), 0, version=0)
 
     def test_disable_sync_when_restarting(self):
         self.ha.is_synchronous_mode = true
@@ -2169,9 +2425,25 @@ class TestHa(PostgresInit):
         self.ha.has_lock = true
         self.assertEqual(self.ha.run_cycle(), 'no action. I am (postgresql0), the leader with the lock')
 
+    @patch.object(global_config.__class__, 'primary_race_backoff', PropertyMock(return_value=3))
+    def test_primary_race_backoff(self):
+        self.p.is_primary = false
+        self.ha.cluster = get_cluster_initialized_with_leader()
+        self.ha.run_cycle()
+        self.assertEqual(self.ha.run_cycle(),
+                         'no action. I am (postgresql0), a secondary, and following a leader (leader)')
+        self.ha.cluster = get_cluster_initialized_without_leader()
+        with patch('patroni.postgresql.Postgresql.replication_state', return_value='streaming'), \
+                patch('patroni.postgresql.Postgresql.last_operation', return_value=11), \
+                patch('patroni.dcs.AbstractDCS.watch', Mock()):
+            self.assertTrue(self.ha.run_cycle().startswith('My (postgresql0) wal position moved'))
+            self.ha.watch(10)
+
     def test_watch(self):
         self.ha.cluster = get_cluster_initialized_with_leader()
         self.ha.watch(0)
+        with patch('patroni.async_executor.AsyncExecutor.busy', PropertyMock(return_value=True)):
+            self.ha.watch(0)
 
     def test_wakeup(self):
         self.ha.wakeup()
@@ -2329,8 +2601,7 @@ class TestHa(PostgresInit):
             self.assertEqual(mock_logger.call_args[0][1], 'Citus')
 
     @patch.object(global_config.__class__, 'is_synchronous_mode', PropertyMock(return_value=True))
-    @patch.object(global_config.__class__, 'is_quorum_commit_mode', PropertyMock(return_value=True))
-    def test_process_sync_replication_prepromote(self):
+    def test__process_multisync_prepromote(self):
         self.p._major_version = 90500
         self.ha.cluster = get_cluster_initialized_without_leader(sync=('other', self.p.name + ',foo'))
         self.p.is_primary = false
@@ -2340,7 +2611,7 @@ class TestHa(PostgresInit):
         self.assertEqual(self.ha.run_cycle(),
                          'Postponing promotion because synchronous replication state was updated by somebody else')
         self.assertEqual(self.ha.dcs.write_sync_state.call_count, 1)
-        self.assertEqual(mock_write_sync.call_args_list[0][0], (self.p.name, None, 0))
+        self.assertEqual(mock_write_sync.call_args_list[0][0], (self.p.name, CaseInsensitiveSet(), 0))
         self.assertEqual(mock_write_sync.call_args_list[0][1], {'version': 0})
 
         mock_set_sync = self.p.config.set_synchronous_standby_names = Mock()
@@ -2348,17 +2619,69 @@ class TestHa(PostgresInit):
         # Postgres 9.5, our name is written to leader of the /sync key, while voters list and ssn is empty
         self.assertEqual(self.ha.run_cycle(), 'promoted self to leader by acquiring session lock')
         self.assertEqual(self.ha.dcs.write_sync_state.call_count, 1)
-        self.assertEqual(mock_write_sync.call_args_list[0][0], (self.p.name, None, 0))
+        self.assertEqual(mock_write_sync.call_args_list[0][0], (self.p.name, CaseInsensitiveSet(), 0))
         self.assertEqual(mock_write_sync.call_args_list[0][1], {'version': 0})
         self.assertEqual(mock_set_sync.call_count, 1)
         self.assertEqual(mock_set_sync.call_args_list[0][0], (None,))
+
+        mock_set_sync.reset_mock()
+        mock_write_sync.reset_mock()
+        self.p.set_role(PostgresqlRole.REPLICA)
+        # Postgres 9.5, with synchronous_mode_strict, our name is written to leader of the /sync key.
+        # Old leader name is written to the /sync key and synchronous_standby_names.
+        with patch.object(global_config.__class__, 'is_synchronous_mode_strict', PropertyMock(return_value=True)):
+            self.assertEqual(self.ha.run_cycle(), 'promoted self to leader by acquiring session lock')
+        self.assertEqual(self.ha.dcs.write_sync_state.call_count, 1)
+        self.assertEqual(mock_write_sync.call_args_list[0][0], (self.p.name, CaseInsensitiveSet(['other']), 0))
+        self.assertEqual(mock_write_sync.call_args_list[0][1], {'version': 0})
+        self.assertEqual(mock_set_sync.call_count, 1)
+        self.assertEqual(mock_set_sync.call_args_list[0][0], ('other',))
 
         self.p._major_version = 90600
         mock_set_sync.reset_mock()
         mock_write_sync.reset_mock()
         self.p.set_role(PostgresqlRole.REPLICA)
+        # Postgres 9.6, with synchronous_mode_strict, our name is written to leader of the sync key.
+        # Voters and synchronous_standby_names are set based on the old value of /sync key.
+        with patch.object(global_config.__class__, 'is_synchronous_mode_strict', PropertyMock(return_value=True)):
+            self.assertEqual(self.ha.run_cycle(), 'promoted self to leader by acquiring session lock')
+        self.assertEqual(mock_write_sync.call_args_list[0][0], (self.p.name, CaseInsensitiveSet(['foo', 'other']), 0))
+        self.assertEqual(mock_write_sync.call_args_list[0][1], {'version': 0})
+        self.assertEqual(mock_set_sync.call_count, 1)
+        self.assertEqual(mock_set_sync.call_args_list[0][0], ('2 (foo,other)',))
+
+        self.p._major_version = 150000
+        mock_set_sync.reset_mock()
+        mock_write_sync.reset_mock()
+        self.p.set_role(PostgresqlRole.REPLICA)
+        self.p.name = 'nonsync'
+        self.ha.cluster = get_cluster_initialized_without_leader(sync=('other', 'postgresql0,foo'),
+                                                                 failover=Failover(0, None, self.p.name, None, None))
+        self.ha.fetch_node_status = get_node_status()
+        # Postgres 15, Non-sync node promoted manually. Our name is written to leader of the sync key.
+        # Voters and synchronous_standby_names are set based on the old value of /sync key.
+        with patch.object(global_config.__class__, 'is_synchronous_mode_strict', PropertyMock(return_value=True)):
+            self.assertEqual(self.ha.run_cycle(), 'promoted self to leader by acquiring session lock')
+        self.assertEqual(mock_write_sync.call_args_list[0][0],
+                         (self.p.name, CaseInsensitiveSet(['foo', 'other', 'postgresql0']), 0))
+        self.assertEqual(mock_write_sync.call_args_list[0][1], {'version': 0})
+        self.assertEqual(mock_set_sync.call_count, 1)
+        self.assertEqual(mock_set_sync.call_args_list[0][0], ('3 (foo,other,postgresql0)',))
+
+    @patch.object(global_config.__class__, 'is_synchronous_mode', PropertyMock(return_value=True))
+    @patch.object(global_config.__class__, 'is_quorum_commit_mode', PropertyMock(return_value=True))
+    def test__process_quorum_prepromote(self):
+        self.p._major_version = 90600
+        self.ha.cluster = get_cluster_initialized_without_leader(sync=('other', self.p.name + ',foo'))
+        self.p.is_primary = false
+        self.p.set_role(PostgresqlRole.REPLICA)
+        mock_write_sync = self.ha.dcs.write_sync_state = Mock(return_value=None)
+        mock_set_sync = self.p.config.set_synchronous_standby_names = Mock()
+
         # Postgres 9.6, with quorum commit we avoid updating /sync key and put some nodes to ssn
-        self.assertEqual(self.ha.run_cycle(), 'promoted self to leader by acquiring session lock')
+        with patch.object(global_config.__class__, 'is_synchronous_mode_strict', PropertyMock(return_value=True)), \
+                patch.object(Postgresql, 'synchronous_standby_names', Mock(return_value='2 (foo,other)')):
+            self.assertEqual(self.ha.run_cycle(), 'promoted self to leader by acquiring session lock')
         self.assertEqual(mock_write_sync.call_count, 0)
         self.assertEqual(mock_set_sync.call_count, 1)
         self.assertEqual(mock_set_sync.call_args_list[0][0], ('2 (foo,other)',))
@@ -2369,7 +2692,10 @@ class TestHa(PostgresInit):
         self.p.name = 'nonsync'
         self.ha.fetch_node_status = get_node_status()
         # Postgres 15, with quorum commit. Non-sync node promoted we avoid updating /sync key and put some nodes to ssn
-        self.assertEqual(self.ha.run_cycle(), 'promoted self to leader by acquiring session lock')
+        with patch.object(global_config.__class__, 'is_synchronous_mode_strict', PropertyMock(return_value=True)), \
+                patch.object(Postgresql, 'synchronous_standby_names',
+                             Mock(return_value='3 ANY (foo,other,postgresql0)')):
+            self.assertEqual(self.ha.run_cycle(), 'promoted self to leader by acquiring session lock')
         self.assertEqual(mock_write_sync.call_count, 0)
         self.assertEqual(mock_set_sync.call_count, 1)
         self.assertEqual(mock_set_sync.call_args_list[0][0], ('ANY 3 (foo,other,postgresql0)',))
@@ -2393,7 +2719,6 @@ class TestHa(PostgresInit):
         self.assertEqual(mock_write_sync.call_args_list[0][1], {'version': None})
         self.assertEqual(mock_set_sync.call_count, 0)
 
-        self.ha._promote_timestamp = 1
         mock_write_sync = self.ha.dcs.write_sync_state = Mock(side_effect=[SyncState(None, self.p.name, None, 0), None])
         # Test /sync key is attempted to set and succeed when missing or invalid
         with patch.object(SyncState, 'is_empty', Mock(side_effect=[True, False])):
@@ -2423,31 +2748,55 @@ class TestHa(PostgresInit):
         self.assertEqual(mock_set_sync.call_count, 1)
         self.assertEqual(mock_set_sync.call_args_list[0][0], ('ANY 1 (other)',))
 
-        # Test ANY 1 (*) when synchronous_mode_strict and no nodes available
+        # Test that we stick with last known sync node when synchronous_mode_strict and no nodes available
         self.p.sync_handler.current_state = Mock(return_value=_SyncState('quorum', 1,
                                                                          CaseInsensitiveSet(['other', 'foo']),
                                                                          CaseInsensitiveSet(),
                                                                          CaseInsensitiveSet()))
         mock_write_sync.reset_mock()
         mock_set_sync.reset_mock()
+        with patch.object(global_config.__class__, 'is_synchronous_mode_strict', PropertyMock(return_value=True)), \
+                patch.object(Postgresql, 'synchronous_standby_names', Mock(return_value='ANY 1 (foo)')):
+            self.ha.run_cycle()
+        mock_write_sync.assert_not_called()
+        self.assertEqual(mock_set_sync.call_count, 1)
+        self.assertEqual(mock_set_sync.call_args_list[0][0], ('ANY 1 (foo)',))
+
+        # Test ANY 1 (__patroni_strict_sync_replica_placeholder__) when synchronous_mode_strict and no nodes available
+        self.ha.cluster = get_cluster_initialized_with_leader(sync=('leader', None))
+        mock_write_sync.reset_mock()
+        mock_set_sync.reset_mock()
         with patch.object(global_config.__class__, 'is_synchronous_mode_strict', PropertyMock(return_value=True)):
             self.ha.run_cycle()
-        self.assertEqual(mock_write_sync.call_count, 1)
-        self.assertEqual(mock_write_sync.call_args_list[0][0], (self.p.name, CaseInsensitiveSet(), 0))
-        self.assertEqual(mock_write_sync.call_args_list[0][1], {'version': 0})
+        mock_write_sync.assert_not_called()
         self.assertEqual(mock_set_sync.call_count, 1)
-        self.assertEqual(mock_set_sync.call_args_list[0][0], ('ANY 1 (*)',))
+        self.assertEqual(mock_set_sync.call_args_list[0][0], ('ANY 1 (__patroni_strict_sync_replica_placeholder__)',))
 
         # Test that _process_quorum_replication doesn't take longer than loop_wait
-        with patch('time.time', Mock(side_effect=[30, 60, 90, 120])):
+        with patch.object(Postgresql, 'synchronous_standby_names', Mock(return_value='ANY 1 (foo)')), \
+                patch('time.time', Mock(side_effect=[30, 60, 90, 120, 150])):
             self.ha.process_sync_replication()
+
+        # Test foo -> ANY 1 (foo) transition
+        self.ha.cluster = get_cluster_initialized_with_leader(sync=('leader', 'foo'))
+        self.p.sync_handler.current_state = Mock(return_value=_SyncState('priority', 1,
+                                                                         CaseInsensitiveSet(['foo']),
+                                                                         CaseInsensitiveSet(['foo']),
+                                                                         CaseInsensitiveSet(['foo'])))
+        mock_write_sync.reset_mock()
+        mock_set_sync.reset_mock()
+        with patch.object(Postgresql, 'synchronous_standby_names', Mock(return_value='ANY 1 (foo)')):
+            self.ha.run_cycle()
+        mock_write_sync.assert_not_called()
+        self.assertEqual(mock_set_sync.call_count, 1)
+        self.assertEqual(mock_set_sync.call_args_list[0][0], ('ANY 1 (foo)',))
 
     def test_is_failover_possible(self):
         self.p._major_version = 140000  # supports_multiple_sync
         self.p.name = 'leader'
         self.ha.fetch_node_status = get_node_status()
         self.ha.cluster = get_cluster_initialized_with_leader(sync=('leader', 'foo,other', 1),
-                                                              failover=Failover(0, 'leader', 'other', None))
+                                                              failover=Failover(0, 'leader', 'other', None, None))
         self.ha.cluster.members.append(Member(0, 'foo', 28, {'api_url': 'http://127.0.0.1:8011/patroni'}))
         # switchover when synchronous_mode = off
         self.assertTrue(self.ha.is_failover_possible())
@@ -2465,12 +2814,12 @@ class TestHa(PostgresInit):
                     self.assertTrue(self.ha.is_failover_possible(exclude_failover_candidate=True))
 
         self.ha.cluster = get_cluster_initialized_with_leader(sync=('leader', 'foo,other', 1),
-                                                              failover=Failover(0, '', 'foo', None))
+                                                              failover=Failover(0, '', 'foo', None, None))
         # failover to missing node foo
         self.assertFalse(self.ha.is_failover_possible())
 
         self.ha.cluster = get_cluster_initialized_with_leader(sync=('leader', 'foo,other', 1),
-                                                              failover=Failover(0, 'leader', '', None))
+                                                              failover=Failover(0, 'leader', '', None, None))
         # switchover from leader when synchronous_mode = off
         self.assertTrue(self.ha.is_failover_possible())
 
@@ -2480,3 +2829,9 @@ class TestHa(PostgresInit):
             with patch.object(global_config.__class__, 'is_quorum_commit_mode', PropertyMock(return_value=True)):
                 # switchover from leader when synchronous_mode = quorum
                 self.assertFalse(self.ha.is_failover_possible())  # failure, because quorum is low
+
+        # switchover to a site with no members
+        self.ha.cluster = get_cluster_initialized_with_leader(sync=('leader', 'foo,other', 1),
+                                                              failover=Failover(0, 'leader', '', None, 'dc3'))
+        self.ha.fetch_node_status = get_node_status(site='dc2')
+        self.assertFalse(self.ha.is_failover_possible(filter_failover_site=True))
