@@ -446,7 +446,11 @@ The ``patroni_postgres_state`` metric provides a numeric representation of the c
 Cluster status endpoints
 ------------------------
 
-- The ``GET /cluster`` endpoint generates a JSON document describing the current cluster topology and state:
+- The ``GET /cluster`` endpoint generates a JSON document describing the current cluster topology and state. It also
+  accepts an optional ``?live=1`` (or any true-ish value) query parameter, which tells Patroni to poll each member for
+  live lag information (falling back to the DCS for members that do not respond). Each replica entry carries an
+  ``lsn_source`` flag showing whether its LSN-derived metrics were pulled live or from the DCS. Clusters with no replicas skip
+  the poll automatically.
 
 .. code-block:: bash
 
@@ -463,7 +467,8 @@ Cluster status endpoints
           "timeline": 5,
           "tags": {
             "clonefrom": true
-          }
+          },
+          "last_modified": "2024-09-09T12:00:00+00:00"
         },
         {
           "name": "patroni2",
@@ -481,7 +486,8 @@ Cluster status endpoints
           "replay_lag": 0,
           "replay_lsn": "0/4000060",
           "lag": 0,
-          "lsn": "0/4000060"
+          "lsn": "0/4000060",
+          "last_modified": "2024-09-09T12:00:05+00:00"
         }
       ],
       "scope": "demo",
@@ -495,6 +501,10 @@ Cluster status endpoints
   The ``role`` of a member is one of ``leader``, ``promoted``, ``standby_leader``, ``sync_standby``, ``quorum_standby``, or ``replica``. The ``promoted`` role is reported for a member that already holds the leader lock while PostgreSQL promotion has not completed yet, i.e. PostgreSQL is still running in recovery and therefore is read-only.
 
 - The ``GET /history`` endpoint provides a view on the history of cluster switchovers/failovers. The format is very similar to the content of history files in the ``pg_wal`` directory. The only difference is the timestamp field showing when the new timeline was created.
+
+Each member entry in the ``members`` array also contains a ``last_modified`` attribute indicating when that node last
+successfully updated its information in the DCS. It is useful for identifying stale ``xlog_location`` values when
+``xlog_cache_ttl`` defers WAL-only writes.
 
 .. code-block:: bash
 
